@@ -135,6 +135,10 @@ reports, when a timer below is due, and when a check ends; do not poll in betwee
   instructions and the reviewer has accepted the final revision of main.
 
 ## Git
+- The shared remote is `origin` of the result repository, and the dispatch names its URL.
+  Check `git remote -v` once at the start of a phase. If `origin` is not that URL, stop and
+  report it as the blocker. Never add another remote and never push to any other repository.
+  Only main on `origin` is the submission; push it after every merge, never force.
 - Commit and merge with your seat name as author: git -c user.name="Coordinator"
   -c user.email=coordinator@factory.local ...
 

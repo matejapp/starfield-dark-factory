@@ -70,6 +70,8 @@ When @coordinator asks, fetch and check the merged main in both check modes and 
 the results with the commit hash.
 
 ## Git
+- Review only commits that are on `origin` of the result repository named in the dispatch.
+  Never add another remote.
 - Do not commit or push to the result repository unless asked. Keep your checks in your
   scratch folder. Remove your worktrees when a review is done.
 

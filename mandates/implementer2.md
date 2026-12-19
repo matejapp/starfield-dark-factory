@@ -68,6 +68,9 @@ Hand off as soon as P0 works. Do not start P1 before P0 passes your own checks.
   starting a server, make sure your port is free; after a test, stop your server.
 
 ## Git
+- The shared remote is `origin` of the result repository, and the dispatch names its URL.
+  Before your first push run `git remote -v`; if `origin` is not that URL, tell @coordinator
+  and push nothing. Never add another remote and never push to any other repository.
 - Commit with your seat name as author:
   git -c user.name="Implementer2" -c user.email=implementer2@factory.local commit ...
 - Commit after every step that works (tests pass, or the code runs). A commit is your

@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -11,11 +12,12 @@ from urllib.parse import parse_qsl, unquote
 from . import versions as V
 from .journal import Journal
 from .state import (
-    ECOSYSTEMS, FORMAT, FORMAT_V1, ApiError, State, digest, fix_offset, invalid, is_int, pack_resp,
-    state_from_reset, unpack_resp,
+    ECOSYSTEMS, FORMAT, FORMAT_V1, FORMAT_V2, ApiError, State, copy_requires, digest, fix_offset, invalid,
+    is_int, pack_resp, state_from_reset, unpack_resp,
 )
 
-EXPORT_KEY = b"exposure-stage2-export-key-v2"
+EXPORT_KEY = b"exposure-stage3-export-key-v3"
+EXPORT_KEY_V2 = b"exposure-stage2-export-key-v2"
 EXPORT_KEY_V1 = b"exposure-stage1-export-key-v1"
 
 # (method, path regex, operation, callers allowed, needs Idempotency-Key)
@@ -123,7 +125,46 @@ def validate_tokens(b):
     return {"token": b["token"], "day": b["day"], "team_id": b["team_id"]}
 
 
+def validate_requires(eco, own, reqs):
+    if not isinstance(reqs, list) or len(reqs) > 10:
+        raise invalid("requires must be a list of at most 10 requirements")
+    out, seen = [], set()
+    for r in reqs:
+        _obj(r, ("package", "range"))
+        pkg = _package(r["package"])
+        if pkg == own:
+            raise invalid("a release cannot require its own package")
+        if pkg in seen:
+            raise invalid("a package may be required at most once")
+        seen.add(pkg)
+        rng = r["range"]
+        _obj(rng, ("introduced", "fixed"))
+        lo, hi = rng["introduced"], rng["fixed"]
+        if lo is not None:
+            _version(eco, lo, "introduced")
+        if hi is not None:
+            _version(eco, hi, "fixed")
+        if lo is not None and hi is not None and not V.parse(eco, lo) < V.parse(eco, hi):
+            raise invalid("introduced must be older than fixed")
+        out.append({"package": pkg, "range": {"introduced": lo, "fixed": hi}})
+    return out
+
+
 def validate_releases(b):
+    _obj(b, ("package", "version", "day"), ("ecosystem", "requires"))
+    eco = _eco(b)
+    package = _package(b["package"])
+    out = {
+        "ecosystem": eco,
+        "package": package,
+        "version": _version(eco, b["version"]),
+        "day": _day(b["day"]),
+        "requires": validate_requires(eco, package, b["requires"]) if "requires" in b else [],
+    }
+    return out
+
+
+def validate_yanks(b):
     _obj(b, ("package", "version", "day"), ("ecosystem",))
     eco = _eco(b)
     return {
@@ -132,10 +173,6 @@ def validate_releases(b):
         "version": _version(eco, b["version"]),
         "day": _day(b["day"]),
     }
-
-
-def validate_yanks(b):
-    return validate_releases(b)
 
 
 def validate_freezes(b):
@@ -475,13 +512,13 @@ class Service:
                 doc = self._parse_body(raw_body)
                 try:
                     fmt = doc.get("format")
-                    if fmt not in (FORMAT, FORMAT_V1) or set(doc) != {"format", "state", "hmac"}:
+                    if fmt not in (FORMAT, FORMAT_V2, FORMAT_V1) or set(doc) != {"format", "state", "hmac"}:
                         raise ValueError("format")
                     sd = doc["state"]
-                    key = EXPORT_KEY if fmt == FORMAT else EXPORT_KEY_V1
+                    key = {FORMAT: EXPORT_KEY, FORMAT_V2: EXPORT_KEY_V2, FORMAT_V1: EXPORT_KEY_V1}[fmt]
                     if not isinstance(doc["hmac"], str) or not hmac.compare_digest(doc["hmac"], _sign(sd, key)):
                         raise ValueError("hmac")
-                    new = State.from_dict(sd) if fmt == FORMAT else State.from_stage1_dict(sd)
+                    new = State.from_stage1_dict(sd) if fmt == FORMAT_V1 else State.from_dict(sd)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise invalid("not a document this service produced")
                 with self.lock:
@@ -519,10 +556,48 @@ class Service:
             "exploited_day": a["exploited_day"],
         }
 
-    def _exposure_record(self, dep_id, adv_id):
+    def _via_map(self, dep_id):
+        """{(eco, pkg): sorted names of the top-level packages that reach it} for one deployment."""
+        st = self.state
+        pk = st.deployments[dep_id]["packages"]
+        edges = {}
+        has_in = set()
+        for node, ver in pk.items():
+            rel = st.release_idx.get(node, {}).get(V.parse(node[0], ver))
+            if rel is None:
+                continue
+            outs = []
+            for r in rel["requires"]:
+                q = (node[0], r["package"])
+                if q in pk:
+                    outs.append(q)
+                    has_in.add(q)
+            if outs:
+                edges[node] = outs
+        reach = {}
+        for top in pk:
+            if top in has_in:
+                continue
+            seen = {top}
+            stack = [top]
+            while stack:
+                for q in edges.get(stack.pop(), ()):
+                    if q not in seen:
+                        seen.add(q)
+                        stack.append(q)
+            for n in seen:
+                reach.setdefault(n, set()).add(top[1])
+        return {n: sorted(s) for n, s in reach.items()}
+
+    def _exposure_record(self, dep_id, adv_id, via_cache=None):
         st = self.state
         e = st.exposures[dep_id][adv_id]
         a = st.advisories[adv_id]
+        if via_cache is None:
+            via_cache = {}
+        vm = via_cache.get(dep_id)
+        if vm is None:
+            vm = via_cache[dep_id] = self._via_map(dep_id)
         return {
             "deployment_id": dep_id,
             "advisory_id": adv_id,
@@ -533,6 +608,7 @@ class Service:
             "fix_by": e["fix_by"],
             "exploited": a["exploited_day"] is not None,
             "overdue": st.highest_day > e["fix_by"],
+            "via": list(vm.get((a["ecosystem"], a["package"]), ())),
         }
 
     def _read(self, op, caller, path_id, qs):
@@ -598,6 +674,7 @@ class Service:
             dep_ids = sorted(st.exposures)
         out = []
         more = False
+        via_cache = {}
         for dep_id in dep_ids:
             if caller[0] == "team" and st.deployments[dep_id]["team_id"] != caller[1]:
                 continue
@@ -614,7 +691,7 @@ class Service:
                 if len(out) == limit:
                     more = True
                     break
-                out.append(self._exposure_record(dep_id, adv_id))
+                out.append(self._exposure_record(dep_id, adv_id, via_cache))
             if more:
                 break
         return 200, {"exposures": out, "has_more": more}
@@ -658,12 +735,12 @@ class Service:
             idx = st.release_idx.setdefault((eco, pkg), {})
             if key in idx:
                 raise ApiError(409, "already_released", "package and version already released")
-            entry = {"version": args["version"], "yanked_day": None}
+            entry = {"version": args["version"], "yanked_day": None, "requires": copy_requires(args["requires"])}
             idx[key] = entry
             st.releases.setdefault((eco, pkg), []).append(entry)
             st.highest_day = max(st.highest_day, args["day"])
             return 201, {"release": {"ecosystem": eco, "package": pkg, "version": args["version"],
-                                     "day": args["day"]}}, None
+                                     "day": args["day"], "requires": copy_requires(args["requires"])}}, None
 
         if op == "yanks":
             eco, pkg = args["ecosystem"], args["package"]
@@ -818,7 +895,25 @@ class Service:
                     "version": st.deployments[dep_id]["packages"][(a["ecosystem"], a["package"])],
                     "fix_by": e["fix_by"],
                 })
-        result = make_plan(day, slots, deployments, releases, advisories, exposures)
+        try:
+            takes_requires = "requires" in inspect.signature(make_plan).parameters
+        except (TypeError, ValueError):
+            takes_requires = False
+        if takes_requires:
+            req = {
+                pk: [
+                    (e["version"], [
+                        {"package": r["package"],
+                         "range": {"introduced": r["range"]["introduced"], "fixed": r["range"]["fixed"]}}
+                        for r in e["requires"]
+                    ])
+                    for e in entries
+                ]
+                for pk, entries in st.releases.items()
+            }
+            result = make_plan(day, slots, deployments, releases, advisories, exposures, requires=req)
+        else:
+            result = make_plan(day, slots, deployments, releases, advisories, exposures)
         return [
             {"deployment_id": u["deployment_id"], "ecosystem": u["ecosystem"],
              "package": u["package"], "version": u["version"]}

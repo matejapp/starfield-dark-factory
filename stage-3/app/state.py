@@ -7,7 +7,8 @@ import zlib
 
 from . import versions as V
 
-FORMAT = "exposure-state-v2"
+FORMAT = "exposure-state-v3"
+FORMAT_V2 = "exposure-state-v2"
 FORMAT_V1 = "exposure-state-v1"
 ECOSYSTEMS = tuple(V.ECOSYSTEMS)
 
@@ -29,6 +30,15 @@ def invalid(message):
 
 def is_int(x):
     return isinstance(x, int) and not isinstance(x, bool)
+
+
+def copy_requires(reqs):
+    """A release's requirements as [{"package", "range": {"introduced", "fixed"}}], copied."""
+    return [
+        {"package": r["package"],
+         "range": {"introduced": r["range"]["introduced"], "fixed": r["range"]["fixed"]}}
+        for r in reqs
+    ]
 
 
 def digest(text):
@@ -65,7 +75,7 @@ class State:
         self.used_tokens = set()
         # deployment_id -> {"team_id","criticality","windows","packages":{(eco,pkg):text},"last_scan_day"}
         self.deployments = {}
-        # (eco, pkg) -> [{"version": text, "yanked_day": int|None}] in release order
+        # (eco, pkg) -> [{"version": text, "yanked_day": int|None, "requires": [...]}] in release order
         self.releases = {}
         self.advisories = {}  # advisory_id -> record (as returned by the API)
         self.exposures = {}  # deployment_id -> {advisory_id: {"opened_day","fix_by"}}
@@ -147,7 +157,10 @@ class State:
                 {
                     "ecosystem": pk[0],
                     "package": pk[1],
-                    "versions": [{"version": e["version"], "yanked_day": e["yanked_day"]} for e in entries],
+                    "versions": [
+                        {"version": e["version"], "yanked_day": e["yanked_day"], "requires": copy_requires(e["requires"])}
+                        for e in entries
+                    ],
                 }
                 for pk, entries in sorted(self.releases.items())
             ],
@@ -209,7 +222,8 @@ class State:
             if r["ecosystem"] not in ECOSYSTEMS:
                 raise ValueError("ecosystem")
             s.releases[(r["ecosystem"], r["package"])] = [
-                {"version": v["version"], "yanked_day": v["yanked_day"]} for v in r["versions"]
+                {"version": v["version"], "yanked_day": v["yanked_day"], "requires": copy_requires(v.get("requires", []))}
+                for v in r["versions"]
             ]
         s.advisories = {}
         for k, a in d["advisories"].items():
@@ -280,7 +294,7 @@ class State:
                 {
                     "ecosystem": "plain",
                     "package": p,
-                    "versions": [{"version": v, "yanked_day": None} for v in vs],
+                    "versions": [{"version": v, "yanked_day": None, "requires": []} for v in vs],
                 }
                 for p, vs in sorted(d["releases"].items())
             ],

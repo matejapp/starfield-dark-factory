@@ -132,7 +132,7 @@ class ContractTest(Base):
 
     def test_release_and_validation(self):
         r = self.post("/releases", {"package": "libz", "version": "1.2.0", "day": 0}, "feed")
-        self.assertEqual(r, (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 0}}))
+        self.assertEqual(r, (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 0, "requires": []}}))
         r = self.post("/releases", {"package": "libz", "version": "1.2.0", "day": 0}, "feed")
         self.assertEqual((r[0], self.code(r)), (409, "already_released"))
         for bad in [
@@ -169,7 +169,7 @@ class ContractTest(Base):
         st, body = self.call("GET", "/exposures", token="ops")
         self.assertEqual(body, {"exposures": [{
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
-            "version": "1.0.0", "opened_day": 3, "fix_by": 33, "exploited": False, "overdue": False}], "has_more": False})
+            "version": "1.0.0", "opened_day": 3, "fix_by": 33, "exploited": False, "overdue": False, "via": ["libz"]}], "has_more": False})
         # summary: crit 3 * sev 75
         self.assertEqual(self.call("GET", "/summary", token="ops")[1],
                          {"day": 3, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 225})
@@ -402,7 +402,7 @@ class Stage2Test(Base):
 
     def test_ecosystems_in_records(self):
         r = self.rel("libz", "2.0", "heron")
-        self.assertEqual(r, (201, {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0}}))
+        self.assertEqual(r, (201, {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0, "requires": []}}))
         self.assertEqual(self.rel("libz", "2.0")[0], 422)  # plain needs three numbers
         self.assertEqual(self.rel("libz", "1.0.0")[0], 201)  # plain libz is another package
         self.assertEqual(self.rel("libz", "1.0.0", "wren")[0], 201)
@@ -563,13 +563,207 @@ class Stage2Test(Base):
         self.assertEqual(self.post("/releases", {"package": "libz", "version": "1.0.0", "day": 7}, "feed")[0], 409)
         # survives a restart, and a new export imports into a fresh data dir
         export = self.call("GET", "/_test/export")[1]
-        self.assertEqual(export["format"], "exposure-state-v2")
+        self.assertEqual(export["format"], "exposure-state-v3")
         self.stop()
         self.start()
         self.assertEqual(self.call("GET", "/summary", token="ops")[1]["day"], 7)
         self.assertEqual(self.call("GET", "/_test/export")[1], export)
         bad = dict(doc, format="exposure-state-v9")
         self.assertEqual(self.call("POST", "/_test/import", bad)[0], 422)
+
+
+class Stage3RequiresTest(Base):
+    ABSENT = object()
+
+    def rel(self, pkg, ver, requires=ABSENT, eco=None, day=0, key=None):
+        body = {"package": pkg, "version": ver, "day": day}
+        if eco:
+            body["ecosystem"] = eco
+        if requires is not self.ABSENT:
+            body["requires"] = requires
+        return self.post("/releases", body, "feed", key)
+
+    @staticmethod
+    def req(pkg, lo=None, hi=None):
+        return {"package": pkg, "range": {"introduced": lo, "fixed": hi}}
+
+    def scan(self, dep, pkgs, day=5):
+        body = {"day": day, "packages": [{"package": p, "version": v} for p, v in pkgs]}
+        r = self.post("/deployments/%s/scans" % dep, body, "scan")
+        self.assertEqual(r[0], 200)
+
+    def advisory(self, pkg, adv="A1"):
+        r = self.post("/advisories", {"advisory_id": adv, "package": pkg,
+                                      "ranges": [{"introduced": None, "fixed": None}],
+                                      "severity": 50, "likelihood": 10, "day": 5}, "feed")
+        self.assertEqual(r[0], 201)
+
+    def via(self, dep="d1"):
+        st, body = self.call("GET", "/exposures?deployment_id=" + dep, token="ops")
+        self.assertEqual(st, 200)
+        return {e["package"]: e["via"] for e in body["exposures"]}
+
+    def test_requires_validation(self):
+        good = self.req("libz", "1.2.0", "2.0.0")
+        bad = [
+            [self.req("p%d" % i) for i in range(11)],         # 11 entries
+            [self.req("app")],                                 # own package
+            [self.req("libz"), self.req("libz", "1.0.0")],     # duplicate package
+            [self.req("libz", "nope")],                        # bad version
+            [self.req("libz", "2.0.0", "1.0.0")],              # introduced > fixed
+            [self.req("libz", "1.0.0", "1.0.0")],              # introduced == fixed
+            [dict(self.req("libz"), extra=1)],                 # unknown key
+            [{"package": "libz"}],                             # missing range
+            [{"range": {"introduced": None, "fixed": None}}],  # missing package
+            [{"package": "libz", "range": {"introduced": None}}],
+            [{"package": "libz", "range": {"introduced": None, "fixed": None, "x": 1}}],
+            [{"package": "libz", "range": []}],
+            [{"package": "Bad Name", "range": {"introduced": None, "fixed": None}}],
+            ["libz"], [None],
+            None, "libz", {}, 5, True,
+        ]
+        for i, reqs in enumerate(bad):
+            r = self.rel("app", "1.0.%d" % i, reqs)
+            self.assertEqual(r[0], 422, reqs)
+            self.assertEqual(self.code(r), "validation_failed", reqs)
+        # the version syntax is the release's ecosystem's
+        r = self.rel("app", "2.0", [self.req("libz", "zzz")], eco="heron")
+        self.assertEqual(r[0], 422)
+        # 10 entries, empty list and a good one are accepted
+        ten = [self.req("p%d" % i) for i in range(10)]
+        self.assertEqual(self.rel("big", "1.0.0", ten)[0], 201)
+        self.assertEqual(self.rel("none", "1.0.0", [])[0], 201)
+        self.assertEqual(self.rel("app", "5.0.0", [good])[0], 201)
+        # nothing was released by the rejected requests
+        self.assertEqual(self.rel("app", "1.0.0", [good])[0], 201)
+
+    def test_requires_422_before_409(self):
+        self.assertEqual(self.rel("app", "1.0.0")[0], 201)
+        r = self.rel("app", "1.0.0", [self.req("app")])
+        self.assertEqual(r[0], 422)
+        r = self.rel("app", "1.0.0", [self.req("libz")])
+        self.assertEqual((r[0], self.code(r)), (409, "already_released"))
+
+    def test_yanks_reject_requires(self):
+        self.rel("app", "1.0.0")
+        r = self.post("/yanks", {"package": "app", "version": "1.0.0", "day": 1, "requires": []}, "feed")
+        self.assertEqual(r[0], 422)
+
+    def test_record_shows_requires(self):
+        r = self.rel("app", "2.1.0", [self.req("libz", "1.2.0", "2.0.0"), self.req("zlib")], day=3)
+        self.assertEqual(r, (201, {"release": {
+            "ecosystem": "plain", "package": "app", "version": "2.1.0", "day": 3,
+            "requires": [{"package": "libz", "range": {"introduced": "1.2.0", "fixed": "2.0.0"}},
+                         {"package": "zlib", "range": {"introduced": None, "fixed": None}}]}}))
+        r = self.rel("app", "2.2.0", day=3)
+        self.assertEqual(r[1]["release"]["requires"], [])
+        r = self.rel("app", "2.3.0", [], day=3)
+        self.assertEqual(r[1]["release"]["requires"], [])
+
+    def test_via_example(self):
+        for v in ("1.0.0",):
+            self.rel("api", v, [self.req("libz")])
+            self.rel("worker", v, [self.req("libz")])
+            self.rel("libz", v)
+            self.rel("solo", v)
+        self.scan("d1", [("api", "1.0.0"), ("worker", "1.0.0"), ("libz", "1.0.0"), ("solo", "1.0.0")])
+        for i, p in enumerate(("libz", "api", "solo", "worker")):
+            self.advisory(p, "A%d" % i)
+        self.assertEqual(self.via(), {"libz": ["api", "worker"], "api": ["api"], "solo": ["solo"], "worker": ["worker"]})
+        # another deployment is independent
+        self.scan("d2", [("libz", "1.0.0")])
+        self.assertEqual(self.via("d2"), {"libz": ["libz"]})
+
+    def test_via_transitive_cycle_and_edges(self):
+        self.rel("a", "1.0.0", [self.req("b")])
+        self.rel("b", "1.0.0", [self.req("c")])
+        self.rel("c", "1.0.0")
+        self.rel("x", "1.0.0", [self.req("y")])
+        self.rel("y", "1.0.0", [self.req("x")])
+        self.rel("m", "1.0.0", [self.req("notrun", "5.0.0", "6.0.0")])  # requires a package not run
+        self.scan("d1", [("a", "1.0.0"), ("b", "1.0.0"), ("c", "1.0.0"), ("x", "1.0.0"), ("y", "1.0.0"), ("m", "1.0.0")])
+        for i, p in enumerate("abcxym"):
+            self.advisory(p, "A%d" % i)
+        v = self.via()
+        self.assertEqual(v["c"], ["a"])
+        self.assertEqual(v["b"], ["a"])
+        self.assertEqual(v["a"], ["a"])
+        self.assertEqual((v["x"], v["y"]), ([], []))   # a cycle has no top-level package
+        self.assertEqual(v["m"], ["m"])
+
+    def test_via_uses_running_version_and_yanked_release(self):
+        self.rel("app", "1.0.0")
+        self.rel("app", "2.0.0", [self.req("libz")])
+        self.rel("libz", "1.0.0")
+        self.scan("d1", [("app", "2.0.0"), ("libz", "1.0.0")])
+        self.advisory("libz")
+        self.assertEqual(self.via(), {"libz": ["app"]})
+        # yanking the release the deployment runs does not change via
+        r = self.post("/yanks", {"package": "app", "version": "2.0.0", "day": 5}, "feed")
+        self.assertEqual(r[0], 200)
+        self.assertEqual(self.via(), {"libz": ["app"]})
+        # a deployment running the old release has no requirement
+        self.scan("d2", [("app", "1.0.0"), ("libz", "1.0.0")])
+        self.assertEqual(self.via("d2"), {"libz": ["libz"]})
+
+    def test_via_is_per_ecosystem(self):
+        self.rel("app", "1.0", [self.req("libz")], eco="heron")
+        self.rel("libz", "1.0.0", eco="plain")
+        body = {"day": 5, "packages": [{"package": "app", "version": "1.0", "ecosystem": "heron"},
+                                       {"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.post("/deployments/d1/scans", body, "scan")[0], 200)
+        self.advisory("libz")
+        self.assertEqual(self.via(), {"libz": ["libz"]})  # the heron app does not require plain libz
+
+    def test_requires_persist_across_restart_and_import(self):
+        self.rel("app", "1.0.0", [self.req("libz", "1.0.0", "2.0.0")])
+        self.rel("libz", "1.0.0")
+        self.scan("d1", [("app", "1.0.0"), ("libz", "1.0.0")])
+        self.advisory("libz")
+        before = self.call("GET", "/exposures", token="ops")[1]
+        self.assertEqual(before["exposures"][0]["via"], ["app"])
+        export = self.call("GET", "/_test/export")
+        self.assertEqual(export[1]["format"], "exposure-state-v3")
+        self.stop()
+        self.start()
+        self.assertEqual(self.call("GET", "/exposures", token="ops")[1], before)
+        self.assertEqual(self.call("GET", "/_test/export")[1], export[1])
+        self.assertEqual(self.rel("app", "1.0.0", day=5)[1]["error"]["code"], "already_released")
+        self.stop()
+        shutil.rmtree(self.dir)
+        self.dir = tempfile.mkdtemp()
+        self.start()
+        self.assertEqual(self.call("POST", "/_test/import", export[1])[0], 204)
+        self.assertEqual(self.call("GET", "/exposures", token="ops")[1], before)
+        self.assertEqual(self.call("GET", "/_test/export")[1], export[1])
+        self.stop()
+        self.start()
+        self.assertEqual(self.call("GET", "/exposures", token="ops")[1], before)
+
+    def test_import_stage2_document(self):
+        import hashlib
+        import hmac as hm
+        from app.service import canonical
+        self.rel("libz", "1.0.0")
+        doc = self.call("GET", "/_test/export")[1]
+        state = json.loads(json.dumps(doc["state"]))
+        text = canonical(self._strip_requires(state))
+        sig = hm.new(b"exposure-stage2-export-key-v2", text.encode(), hashlib.sha256).hexdigest()
+        r = self.call("POST", "/_test/import", {"format": "exposure-state-v2", "state": json.loads(text), "hmac": sig})
+        self.assertEqual(r[0], 204)
+        self.assertEqual(self.call("GET", "/_test/export")[1]["format"], "exposure-state-v3")
+        self.assertEqual(self.rel("libz", "1.0.0")[1]["error"]["code"], "already_released")
+        self.assertEqual(self.rel("app", "1.0.0", [self.req("libz")])[0], 201)
+
+    @staticmethod
+    def _strip_requires(state):
+        def walk(x):
+            if isinstance(x, dict):
+                return {k: walk(v) for k, v in x.items() if k != "requires"}
+            if isinstance(x, list):
+                return [walk(v) for v in x]
+            return x
+        return walk(state)
 
 
 class ConcurrencyTest(Base):

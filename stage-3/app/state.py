@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import zlib
+from bisect import bisect_right
 
 from . import versions as V
 
@@ -39,6 +40,10 @@ def copy_requires(reqs):
          "range": {"introduced": r["range"]["introduced"], "fixed": r["range"]["fixed"]}}
         for r in reqs
     ]
+
+
+def _first(entry):
+    return entry[0]
 
 
 def digest(text):
@@ -83,6 +88,12 @@ class State:
         self.plans = {}  # day -> plan
         self.highest_day = 0
         self.idem = {}  # caller -> key -> {"path","body": digest,"status","z": packed response}
+        # History, for reading the fleet as it stood at the end of a past day (as_of).
+        self.floor = 0  # the earliest day as_of may name (the highest day an imported stage-1/2 document records)
+        self.dep_hist = {}  # deployment_id -> [(day, criticality, windows)] in order; the first entry is day 0
+        self.scan_hist = {}  # deployment_id -> [scan day, ...] in order
+        self.pkg_hist = {}  # deployment_id -> {(eco, pkg): [(day, version text | None), ...]} changes only
+        self.exp_hist = {}  # deployment_id -> {advisory_id: [[start, opened_day, fix_by, end | None], ...]}
         self.rebuild_indexes()
 
     # ---- derived data -------------------------------------------------
@@ -134,6 +145,125 @@ class State:
             if f[0] <= day <= f[1]:
                 return True
         return False
+
+    # ---- history --------------------------------------------------------
+    def start_history(self, dep_id):
+        self.dep_hist[dep_id] = [(0, self.deployments[dep_id]["criticality"],
+                                  list(self.deployments[dep_id]["windows"]))]
+
+    def seed_history(self):
+        """History of a state that arrives without any: the state as it is stands for every day from now on."""
+        self.floor = self.highest_day
+        self.dep_hist, self.scan_hist, self.pkg_hist, self.exp_hist = {}, {}, {}, {}
+        for dep_id, d in self.deployments.items():
+            self.start_history(dep_id)
+            lsd = d["last_scan_day"]
+            if lsd is not None:
+                self.scan_hist[dep_id] = [lsd]
+            if d["packages"]:
+                self.pkg_hist[dep_id] = {pk: [(lsd or 0, v)] for pk, v in d["packages"].items()}
+        for dep_id, exps in self.exposures.items():
+            self.exp_hist[dep_id] = {
+                adv: [[0, e["opened_day"], e["fix_by"], None]] for adv, e in exps.items()
+            }
+
+    def record_change(self, dep_id, day):
+        d = self.deployments[dep_id]
+        self.dep_hist[dep_id].append((day, d["criticality"], list(d["windows"])))
+
+    def record_scan(self, dep_id, day, old, new):
+        self.scan_hist.setdefault(dep_id, []).append(day)
+        log = None
+        for pk, v in new.items():
+            if old.get(pk) != v:
+                if log is None:
+                    log = self.pkg_hist.setdefault(dep_id, {})
+                log.setdefault(pk, []).append((day, v))
+        for pk in old:
+            if pk not in new:
+                if log is None:
+                    log = self.pkg_hist.setdefault(dep_id, {})
+                log.setdefault(pk, []).append((day, None))
+
+    def record_open(self, dep_id, adv_id, day, fix_by):
+        self.exp_hist.setdefault(dep_id, {}).setdefault(adv_id, []).append([day, day, fix_by, None])
+
+    def record_close(self, dep_id, adv_id, day):
+        self.exp_hist[dep_id][adv_id][-1][3] = day
+
+    def attrs_at(self, dep_id, d):
+        """(criticality, windows) the deployment had at the end of day d."""
+        log = self.dep_hist[dep_id]
+        i = bisect_right(log, d, key=_first)
+        e = log[i - 1] if i else log[0]
+        return e[1], e[2]
+
+    def last_scan_at(self, dep_id, d):
+        days = self.scan_hist.get(dep_id)
+        if not days:
+            return None
+        i = bisect_right(days, d)
+        return days[i - 1] if i else None
+
+    def packages_at(self, dep_id, d):
+        """{(eco, pkg): version text} the latest scan up to day d reported."""
+        out = {}
+        for pk, log in self.pkg_hist.get(dep_id, {}).items():
+            i = bisect_right(log, d, key=_first)
+            if i:
+                v = log[i - 1][1]
+                if v is not None:
+                    out[pk] = v
+        return out
+
+    @staticmethod
+    def open_at(intervals, d):
+        """The interval of an exposure that is open at the end of day d, or None."""
+        for iv in intervals:
+            if iv[0] <= d and (iv[3] is None or iv[3] > d):
+                return iv
+        return None
+
+    def history_to_dict(self):
+        return {
+            "floor": self.floor,
+            "dep": {k: [[e[0], e[1], list(e[2])] for e in v] for k, v in self.dep_hist.items()},
+            "scans": {k: list(v) for k, v in self.scan_hist.items()},
+            "pkgs": {
+                k: [[pk[0], pk[1], [[e[0], e[1]] for e in log]] for pk, log in sorted(v.items())]
+                for k, v in self.pkg_hist.items()
+            },
+            "exp": {
+                k: [[adv, [list(iv) for iv in ivs]] for adv, ivs in sorted(v.items())]
+                for k, v in self.exp_hist.items()
+            },
+        }
+
+    def load_history(self, h):
+        floor = h["floor"]
+        if not is_int(floor):
+            raise ValueError("floor")
+        self.floor = floor
+        self.dep_hist = {}
+        for k, v in h["dep"].items():
+            if k not in self.deployments or not v:
+                raise ValueError("history")
+            self.dep_hist[k] = [(e[0], e[1], list(e[2])) for e in v]
+        if set(self.dep_hist) != set(self.deployments):
+            raise ValueError("history")
+        self.scan_hist = {k: list(v) for k, v in h["scans"].items()}
+        self.pkg_hist = {}
+        for k, v in h["pkgs"].items():
+            log = {}
+            for eco, pkg, entries in v:
+                if eco not in ECOSYSTEMS:
+                    raise ValueError("ecosystem")
+                log[(eco, pkg)] = [(e[0], e[1]) for e in entries]
+            self.pkg_hist[k] = log
+        self.exp_hist = {
+            k: {adv: [[iv[0], iv[1], iv[2], iv[3]] for iv in ivs] for adv, ivs in v}
+            for k, v in h["exp"].items()
+        }
 
     # ---- serialisation ------------------------------------------------
     def to_dict(self):
@@ -192,6 +322,7 @@ class State:
             },
             "highest_day": self.highest_day,
             "idem": {caller: dict(keys) for caller, keys in self.idem.items()},
+            "history": self.history_to_dict(),
         }
 
     @staticmethod
@@ -269,6 +400,10 @@ class State:
                 for key, r in keys.items()
             }
         s.rebuild_indexes()
+        if d.get("history") is not None:
+            s.load_history(d["history"])
+        else:
+            s.seed_history()
         return s
 
     @staticmethod
@@ -346,5 +481,6 @@ def state_from_reset(body):
             "packages": {},
             "last_scan_day": None,
         }
+        s.start_history(d["deployment_id"])
     s.rebuild_indexes()
     return s

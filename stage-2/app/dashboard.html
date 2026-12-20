@@ -163,14 +163,14 @@
   }
 
   function open() {
-    var token = tokenInput.value.trim();
-    if (!token) { showError("Enter the ops token."); return; }
+    var token = tokenInput.value;  // sent exactly as typed
+    if (token === "") { showError("Enter the ops token."); return; }
     load(token, true);
   }
 
   function refresh() {
-    var token = storedToken || tokenInput.value.trim();
-    if (!token) { showError("Enter the ops token."); return; }
+    var token = storedToken !== null ? storedToken : tokenInput.value;
+    if (token === "") { showError("Enter the ops token."); return; }
     load(token, true);
   }
 

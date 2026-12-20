@@ -1,5 +1,10 @@
 """In-memory state of the exposure service and its JSON (de)serialisation (stage 2)."""
 
+import base64
+import hashlib
+import json
+import zlib
+
 from . import versions as V
 
 FORMAT = "exposure-state-v2"
@@ -24,6 +29,21 @@ def invalid(message):
 
 def is_int(x):
     return isinstance(x, int) and not isinstance(x, bool)
+
+
+def digest(text):
+    """Digest of a request body's canonical text, kept instead of the text for the repeat check."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def pack_resp(resp):
+    """A stored response as a compact ASCII string."""
+    raw = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+    return base64.b64encode(zlib.compress(raw, 1)).decode("ascii")
+
+
+def unpack_resp(z):
+    return json.loads(zlib.decompress(base64.b64decode(z)).decode("utf-8"))
 
 
 def fix_offset(severity):
@@ -52,7 +72,7 @@ class State:
         self.freezes = {}  # deployment_id -> [[from, until, day], ...]
         self.plans = {}  # day -> plan
         self.highest_day = 0
-        self.idem = {}  # caller -> key -> {"path","body","status","resp"}
+        self.idem = {}  # caller -> key -> {"path","body": digest,"status","z": packed response}
         self.rebuild_indexes()
 
     # ---- derived data -------------------------------------------------
@@ -158,13 +178,7 @@ class State:
                 for day, p in self.plans.items()
             },
             "highest_day": self.highest_day,
-            "idem": {
-                caller: {
-                    key: {"path": r["path"], "body": r["body"], "status": r["status"], "resp": r["resp"]}
-                    for key, r in keys.items()
-                }
-                for caller, keys in self.idem.items()
-            },
+            "idem": {caller: dict(keys) for caller, keys in self.idem.items()},
         }
 
     @staticmethod
@@ -237,7 +251,7 @@ class State:
         s.idem = {}
         for caller, keys in d["idem"].items():
             s.idem[caller] = {
-                key: {"path": r["path"], "body": r["body"], "status": r["status"], "resp": r["resp"]}
+                key: {"path": r["path"], "body": r["body"], "status": r["status"], "z": r["z"]}
                 for key, r in keys.items()
             }
         s.rebuild_indexes()
@@ -284,7 +298,18 @@ class State:
                 for day, p in d["plans"].items()
             },
             "highest_day": d["highest_day"],
-            "idem": d["idem"],
+            "idem": {
+                caller: {
+                    key: {
+                        "path": r["path"],
+                        "body": digest(r["body"]),
+                        "status": r["status"],
+                        "z": pack_resp(r["resp"]),
+                    }
+                    for key, r in keys.items()
+                }
+                for caller, keys in d["idem"].items()
+            },
         }
         return State.from_dict(v2)
 

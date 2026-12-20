@@ -3,15 +3,19 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import threading
 from urllib.parse import parse_qsl, unquote
 
 from . import versions as V
 from .journal import Journal
-from .state import FORMAT, ApiError, State, fix_offset, invalid, is_int, state_from_reset
+from .state import (
+    ECOSYSTEMS, FORMAT, FORMAT_V1, ApiError, State, fix_offset, invalid, is_int, state_from_reset,
+)
 
-EXPORT_KEY = b"exposure-stage1-export-key-v1"
+EXPORT_KEY = b"exposure-stage2-export-key-v2"
+EXPORT_KEY_V1 = b"exposure-stage1-export-key-v1"
 
 # (method, path regex, operation, callers allowed, needs Idempotency-Key)
 ROUTES = [
@@ -26,6 +30,10 @@ ROUTES = [
     ("GET", r"/exposures", "list_exposures", ("ops", "team"), False),
     ("POST", r"/plans", "plans", ("ops",), True),
     ("GET", r"/summary", "summary", ("ops",), False),
+]
+ROUTES += [
+    ("POST", r"/yanks", "yanks", ("feed",), True),
+    ("POST", r"/freezes", "freezes", ("team", "ops"), True),
 ]
 ROUTES = [(m, re.compile(p), op, who, idem) for (m, p, op, who, idem) in ROUTES]
 DEPLOYMENT_OPS = ("scans", "get_deployment", "changes")
@@ -51,10 +59,17 @@ def _day(x, name="day"):
     return x
 
 
-def _version(x, name="version"):
-    if V.parse_version(x) is None:
-        raise invalid("%s is not a valid version" % name)
+def _version(eco, x, name="version"):
+    if V.parse(eco, x) is None:
+        raise invalid("%s is not a valid %s version" % (name, eco))
     return x
+
+
+def _eco(b):
+    eco = b.get("ecosystem", "plain")
+    if not isinstance(eco, str) or eco not in ECOSYSTEMS:
+        raise invalid("unknown ecosystem")
+    return eco
 
 
 def _package(x):
@@ -108,12 +123,32 @@ def validate_tokens(b):
 
 
 def validate_releases(b):
-    _obj(b, ("package", "version", "day"))
-    return {"package": _package(b["package"]), "version": _version(b["version"]), "day": _day(b["day"])}
+    _obj(b, ("package", "version", "day"), ("ecosystem",))
+    eco = _eco(b)
+    return {
+        "ecosystem": eco,
+        "package": _package(b["package"]),
+        "version": _version(eco, b["version"]),
+        "day": _day(b["day"]),
+    }
+
+
+def validate_yanks(b):
+    return validate_releases(b)
+
+
+def validate_freezes(b):
+    _obj(b, ("deployment_id", "from", "until", "day"))
+    _id(b["deployment_id"], "deployment_id")
+    day, frm, until = _day(b["day"]), _day(b["from"], "from"), _day(b["until"], "until")
+    if frm < day or until < frm:
+        raise invalid("from must be at least day, and until at least from")
+    return {"deployment_id": b["deployment_id"], "from": frm, "until": until, "day": day}
 
 
 def validate_advisories(b):
-    _obj(b, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    _obj(b, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"), ("ecosystem",))
+    eco = _eco(b)
     _id(b["advisory_id"], "advisory_id")
     _package(b["package"])
     rs = b["ranges"]
@@ -124,10 +159,10 @@ def validate_advisories(b):
         _obj(r, ("introduced", "fixed"))
         lo, hi = r["introduced"], r["fixed"]
         if lo is not None:
-            _version(lo, "introduced")
+            _version(eco, lo, "introduced")
         if hi is not None:
-            _version(hi, "fixed")
-        if lo is not None and hi is not None and not V.parse_version(lo) < V.parse_version(hi):
+            _version(eco, hi, "fixed")
+        if lo is not None and hi is not None and not V.parse(eco, lo) < V.parse(eco, hi):
             raise invalid("introduced must be older than fixed")
         ranges.append({"introduced": lo, "fixed": hi})
     sev, lik = b["severity"], b["likelihood"]
@@ -137,6 +172,7 @@ def validate_advisories(b):
         raise invalid("likelihood must be an integer from 0 to 1000")
     return {
         "advisory_id": b["advisory_id"],
+        "ecosystem": eco,
         "package": b["package"],
         "ranges": ranges,
         "severity": sev,
@@ -157,13 +193,14 @@ def validate_scans(b):
         raise invalid("packages must be a list")
     out, seen = [], set()
     for p in pk:
-        _obj(p, ("package", "version"))
+        _obj(p, ("package", "version"), ("ecosystem",))
+        eco = _eco(p)
         _package(p["package"])
-        _version(p["version"])
-        if p["package"] in seen:
+        _version(eco, p["version"])
+        if (eco, p["package"]) in seen:
             raise invalid("package listed twice")
-        seen.add(p["package"])
-        out.append({"package": p["package"], "version": p["version"]})
+        seen.add((eco, p["package"]))
+        out.append({"ecosystem": eco, "package": p["package"], "version": p["version"]})
     return {"day": _day(b["day"]), "packages": out}
 
 
@@ -195,6 +232,8 @@ VALIDATORS = {
     "scans": validate_scans,
     "changes": validate_changes,
     "plans": validate_plans,
+    "yanks": validate_yanks,
+    "freezes": validate_freezes,
 }
 
 
@@ -238,8 +277,30 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
-def _sign(state_dict):
-    return hmac.new(EXPORT_KEY, canonical(state_dict).encode("utf-8"), hashlib.sha256).hexdigest()
+def _sign(state_dict, key=EXPORT_KEY):
+    return hmac.new(key, canonical(state_dict).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+class Raw:
+    """A non-JSON response body."""
+
+    def __init__(self, data, content_type):
+        self.data = data
+        self.content_type = content_type
+
+
+_PLACEHOLDER = (
+    b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Exposure dashboard</title></head>"
+    b"<body><h1>Exposure dashboard</h1></body></html>"
+)
+
+
+def _load_dashboard():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html"), "rb") as f:
+            return f.read()
+    except OSError:
+        return _PLACEHOLDER
 
 
 def _get_planner():
@@ -260,6 +321,7 @@ class Service:
         self.lock = threading.RLock()
         self.journal = Journal(data_dir)
         self.state = State()
+        self.dashboard = _load_dashboard()
         self._replay()
         self.journal.open_append()
 
@@ -298,6 +360,8 @@ class Service:
         path, _, qs = rawpath.partition("?")
         if method == "GET" and path == "/health":
             return 200, {"status": "ok"}
+        if method == "GET" and path == "/dashboard":
+            return 200, Raw(self.dashboard, "text/html; charset=utf-8")
         if path.startswith("/_test/"):
             return self._handle_test(method, path, raw_body)
         for m, rx, op, who, needs_key in ROUTES:
@@ -343,6 +407,8 @@ class Service:
         # body
         body = self._parse_body(raw_body)
         args = VALIDATORS[op](body)
+        if op == "freezes":
+            args["_team"] = caller[1] if caller[0] == "team" else None
         if idem_header is None or not 1 <= len(idem_header) <= 200:
             raise invalid("Idempotency-Key header of 1 to 200 characters required")
         cid = _caller_id(caller)
@@ -405,12 +471,14 @@ class Service:
             if method == "POST" and path == "/_test/import":
                 doc = self._parse_body(raw_body)
                 try:
-                    if doc.get("format") != FORMAT or set(doc) != {"format", "state", "hmac"}:
+                    fmt = doc.get("format")
+                    if fmt not in (FORMAT, FORMAT_V1) or set(doc) != {"format", "state", "hmac"}:
                         raise ValueError("format")
                     sd = doc["state"]
-                    if not isinstance(doc["hmac"], str) or not hmac.compare_digest(doc["hmac"], _sign(sd)):
+                    key = EXPORT_KEY if fmt == FORMAT else EXPORT_KEY_V1
+                    if not isinstance(doc["hmac"], str) or not hmac.compare_digest(doc["hmac"], _sign(sd, key)):
                         raise ValueError("hmac")
-                    new = State.from_dict(sd)
+                    new = State.from_dict(sd) if fmt == FORMAT else State.from_stage1_dict(sd)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise invalid("not a document this service produced")
                 with self.lock:
@@ -429,7 +497,9 @@ class Service:
             "team_id": d["team_id"],
             "criticality": d["criticality"],
             "windows": list(d["windows"]),
-            "packages": [{"package": p, "version": v} for p, v in sorted(d["packages"].items())],
+            "packages": [
+                {"ecosystem": e, "package": p, "version": v} for (e, p), v in sorted(d["packages"].items())
+            ],
             "last_scan_day": d["last_scan_day"],
         }
 
@@ -437,6 +507,7 @@ class Service:
         a = self.state.advisories[adv_id]
         return {
             "advisory_id": a["advisory_id"],
+            "ecosystem": a["ecosystem"],
             "package": a["package"],
             "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in a["ranges"]],
             "severity": a["severity"],
@@ -452,8 +523,9 @@ class Service:
         return {
             "deployment_id": dep_id,
             "advisory_id": adv_id,
+            "ecosystem": a["ecosystem"],
             "package": a["package"],
-            "version": st.deployments[dep_id]["packages"][a["package"]],
+            "version": st.deployments[dep_id]["packages"][(a["ecosystem"], a["package"])],
             "opened_day": e["opened_day"],
             "fix_by": e["fix_by"],
             "exploited": a["exploited_day"] is not None,
@@ -494,8 +566,11 @@ class Service:
         st = self.state
         params = {}
         for k, v in parse_qsl(qs, keep_blank_values=True):
-            if k in ("deployment_id", "limit", "after") and k not in params:
+            if k in ("deployment_id", "limit", "after", "ecosystem") and k not in params:
                 params[k] = v
+        eco = params.get("ecosystem")
+        if eco is not None and eco not in ECOSYSTEMS:
+            raise invalid("unknown ecosystem")
         limit = 100
         if "limit" in params:
             lv = params["limit"]
@@ -530,6 +605,8 @@ class Service:
                 continue
             for adv_id in sorted(exps):
                 if after is not None and (dep_id, adv_id) <= after:
+                    continue
+                if eco is not None and st.advisories[adv_id]["ecosystem"] != eco:
                     continue
                 if len(out) == limit:
                     more = True
@@ -573,19 +650,45 @@ class Service:
             return 200, resp, None
 
         if op == "releases":
-            key = (args["package"], args["version"])
-            if key in st.release_set:
+            eco, pkg = args["ecosystem"], args["package"]
+            key = V.parse(eco, args["version"])
+            idx = st.release_idx.setdefault((eco, pkg), {})
+            if key in idx:
                 raise ApiError(409, "already_released", "package and version already released")
-            st.release_set.add(key)
-            st.releases.setdefault(args["package"], []).append(args["version"])
+            entry = {"version": args["version"], "yanked_day": None}
+            idx[key] = entry
+            st.releases.setdefault((eco, pkg), []).append(entry)
             st.highest_day = max(st.highest_day, args["day"])
-            return 201, {"release": {"package": args["package"], "version": args["version"], "day": args["day"]}}, None
+            return 201, {"release": {"ecosystem": eco, "package": pkg, "version": args["version"],
+                                     "day": args["day"]}}, None
+
+        if op == "yanks":
+            eco, pkg = args["ecosystem"], args["package"]
+            entry = st.release_idx.get((eco, pkg), {}).get(V.parse(eco, args["version"]))
+            if entry is None:
+                raise ApiError(409, "unknown_release", "package and version have not been released")
+            if entry["yanked_day"] is not None:
+                raise ApiError(409, "already_yanked", "release already yanked")
+            entry["yanked_day"] = args["day"]
+            st.highest_day = max(st.highest_day, args["day"])
+            return 200, {"yank": {"ecosystem": eco, "package": pkg, "version": entry["version"],
+                                  "day": args["day"]}}, None
+
+        if op == "freezes":
+            dep = st.deployments.get(args["deployment_id"])
+            if dep is None or (args.get("_team") is not None and dep["team_id"] != args["_team"]):
+                raise ApiError(404, "not_found", "unknown deployment")
+            st.freezes.setdefault(args["deployment_id"], []).append([args["from"], args["until"], args["day"]])
+            st.highest_day = max(st.highest_day, args["day"])
+            return 201, {"freeze": {"deployment_id": args["deployment_id"], "from": args["from"],
+                                    "until": args["until"], "day": args["day"]}}, None
 
         if op == "advisories":
             if args["advisory_id"] in st.advisories:
                 raise ApiError(409, "already_exists", "advisory already exists")
             rec = {
                 "advisory_id": args["advisory_id"],
+                "ecosystem": args["ecosystem"],
                 "package": args["package"],
                 "ranges": [dict(r) for r in args["ranges"]],
                 "severity": args["severity"],
@@ -595,13 +698,13 @@ class Service:
             }
             st.advisories[rec["advisory_id"]] = rec
             st.index_advisory(rec["advisory_id"], rec)
-            ranges = st.adv_parsed[rec["advisory_id"]]
             off = fix_offset(rec["severity"])
+            pk = (rec["ecosystem"], rec["package"])
             for dep_id, dep in st.deployments.items():
-                ver = dep["packages"].get(rec["package"])
+                ver = dep["packages"].get(pk)
                 if ver is None:
                     continue
-                if V.in_any_range(V.parse_version(ver), ranges):
+                if st.in_advisory(rec["advisory_id"], V.parse(pk[0], ver)):
                     st.exposures.setdefault(dep_id, {})[rec["advisory_id"]] = {
                         "opened_day": args["day"],
                         "fix_by": args["day"] + off,
@@ -620,22 +723,25 @@ class Service:
         if op == "scans":
             dep = st.deployments[path_id]
             new = {}
+            keys = {}
             for p in args["packages"]:
-                if (p["package"], p["version"]) not in st.release_set:
+                pk = (p["ecosystem"], p["package"])
+                key = V.parse(pk[0], p["version"])
+                if key not in st.release_idx.get(pk, {}):
                     raise ApiError(409, "unknown_release", "package and version have not been released")
-                new[p["package"]] = p["version"]
+                new[pk] = p["version"]
+                keys[pk] = key
             dep["packages"] = new
             dep["last_scan_day"] = args["day"]
             exps = st.exposures.get(path_id, {})
             for adv_id in list(exps):
                 a = st.advisories[adv_id]
-                ver = new.get(a["package"])
-                if ver is None or not V.in_any_range(V.parse_version(ver), st.adv_parsed[adv_id]):
+                pk = (a["ecosystem"], a["package"])
+                if pk not in keys or not st.in_advisory(adv_id, keys[pk]):
                     del exps[adv_id]
-            for pkg, ver in new.items():
-                vt = V.parse_version(ver)
-                for adv_id in st.adv_by_pkg.get(pkg, ()):
-                    if adv_id not in exps and V.in_any_range(vt, st.adv_parsed[adv_id]):
+            for pk, key in keys.items():
+                for adv_id in st.adv_by_pkg.get(pk, ()):
+                    if adv_id not in exps and st.in_advisory(adv_id, key):
                         exps[adv_id] = {
                             "opened_day": args["day"],
                             "fix_by": args["day"] + fix_offset(st.advisories[adv_id]["severity"]),
@@ -673,14 +779,22 @@ class Service:
         st = self.state
         make_plan = _get_planner()
         deployments = {
-            k: {"criticality": d["criticality"], "windows": list(d["windows"]), "packages": dict(d["packages"])}
+            k: {
+                "criticality": d["criticality"],
+                "windows": list(d["windows"]),
+                "frozen": st.is_frozen(k, day),
+                "packages": dict(d["packages"]),
+            }
             for k, d in st.deployments.items()
         }
-        releases = {
-            pkg: sorted(vs, key=V.parse_version) for pkg, vs in st.releases.items()
-        }
+        releases = {}
+        for pk, entries in st.releases.items():
+            live = [e["version"] for e in entries if e["yanked_day"] is None]
+            if live:
+                releases[pk] = sorted(live, key=lambda t, eco=pk[0]: V.parse(eco, t))
         advisories = {
             k: {
+                "ecosystem": a["ecosystem"],
                 "package": a["package"],
                 "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in a["ranges"]],
                 "severity": a["severity"],
@@ -692,16 +806,18 @@ class Service:
         for dep_id in sorted(st.exposures):
             for adv_id in sorted(st.exposures[dep_id]):
                 e = st.exposures[dep_id][adv_id]
-                pkg = st.advisories[adv_id]["package"]
+                a = st.advisories[adv_id]
                 exposures.append({
                     "deployment_id": dep_id,
                     "advisory_id": adv_id,
-                    "package": pkg,
-                    "version": st.deployments[dep_id]["packages"][pkg],
+                    "ecosystem": a["ecosystem"],
+                    "package": a["package"],
+                    "version": st.deployments[dep_id]["packages"][(a["ecosystem"], a["package"])],
                     "fix_by": e["fix_by"],
                 })
         result = make_plan(day, slots, deployments, releases, advisories, exposures)
         return [
-            {"deployment_id": u["deployment_id"], "package": u["package"], "version": u["version"]}
-            for u in list(result)[:slots]
+            {"deployment_id": u["deployment_id"], "ecosystem": u["ecosystem"],
+             "package": u["package"], "version": u["version"]}
+            for u in result
         ]

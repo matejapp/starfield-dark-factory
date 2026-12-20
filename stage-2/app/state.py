@@ -1,8 +1,10 @@
-"""In-memory state of the exposure service and its JSON (de)serialisation."""
+"""In-memory state of the exposure service and its JSON (de)serialisation (stage 2)."""
 
 from . import versions as V
 
-FORMAT = "exposure-state-v1"
+FORMAT = "exposure-state-v2"
+FORMAT_V1 = "exposure-state-v1"
+ECOSYSTEMS = tuple(V.ECOSYSTEMS)
 
 
 class ApiError(Exception):
@@ -41,11 +43,13 @@ class State:
         self.scanner_token = None
         self.ops_token = None
         self.used_tokens = set()
-        # deployment_id -> {"team_id","criticality","windows","packages":{pkg:ver},"last_scan_day"}
+        # deployment_id -> {"team_id","criticality","windows","packages":{(eco,pkg):text},"last_scan_day"}
         self.deployments = {}
-        self.releases = {}  # package -> [version, ...] in release order
+        # (eco, pkg) -> [{"version": text, "yanked_day": int|None}] in release order
+        self.releases = {}
         self.advisories = {}  # advisory_id -> record (as returned by the API)
         self.exposures = {}  # deployment_id -> {advisory_id: {"opened_day","fix_by"}}
+        self.freezes = {}  # deployment_id -> [[from, until, day], ...]
         self.plans = {}  # day -> plan
         self.highest_day = 0
         self.idem = {}  # caller -> key -> {"path","body","status","resp"}
@@ -62,23 +66,44 @@ class State:
             self.tokens[self.scanner_token] = ("scanner",)
         if self.ops_token is not None:
             self.tokens[self.ops_token] = ("ops",)
-        self.release_set = set()
-        for pkg, vs in self.releases.items():
-            for v in vs:
-                self.release_set.add((pkg, v))
+        self.release_idx = {}  # (eco, pkg) -> {key: entry}
+        for pk, entries in self.releases.items():
+            idx = {}
+            for e in entries:
+                key = V.parse(pk[0], e["version"])
+                if key is None:
+                    raise ValueError("bad release version")
+                idx.setdefault(key, e)
+            self.release_idx[pk] = idx
         self.adv_by_pkg = {}
         self.adv_parsed = {}
         for adv_id, adv in self.advisories.items():
             self.index_advisory(adv_id, adv)
 
     def index_advisory(self, adv_id, adv):
-        self.adv_by_pkg.setdefault(adv["package"], []).append(adv_id)
+        eco = adv["ecosystem"]
+        self.adv_by_pkg.setdefault((eco, adv["package"]), []).append(adv_id)
         parsed = []
         for r in adv["ranges"]:
-            lo = V.parse_version(r["introduced"]) if r["introduced"] is not None else None
-            hi = V.parse_version(r["fixed"]) if r["fixed"] is not None else None
-            parsed.append({"introduced": lo, "fixed": hi})
+            lo = V.parse(eco, r["introduced"]) if r["introduced"] is not None else None
+            hi = V.parse(eco, r["fixed"]) if r["fixed"] is not None else None
+            if (r["introduced"] is not None and lo is None) or (r["fixed"] is not None and hi is None):
+                raise ValueError("bad range bound")
+            parsed.append((lo, hi))
         self.adv_parsed[adv_id] = parsed
+
+    def in_advisory(self, adv_id, key):
+        """True when the version key lies inside one of the advisory's ranges."""
+        for lo, hi in self.adv_parsed[adv_id]:
+            if (lo is None or not key < lo) and (hi is None or key < hi):
+                return True
+        return False
+
+    def is_frozen(self, dep_id, day):
+        for f in self.freezes.get(dep_id, ()):
+            if f[0] <= day <= f[1]:
+                return True
+        return False
 
     # ---- serialisation ------------------------------------------------
     def to_dict(self):
@@ -93,15 +118,23 @@ class State:
                     "team_id": d["team_id"],
                     "criticality": d["criticality"],
                     "windows": list(d["windows"]),
-                    "packages": dict(d["packages"]),
+                    "packages": [[e, p, v] for (e, p), v in sorted(d["packages"].items())],
                     "last_scan_day": d["last_scan_day"],
                 }
                 for k, d in self.deployments.items()
             },
-            "releases": {k: list(v) for k, v in self.releases.items()},
+            "releases": [
+                {
+                    "ecosystem": pk[0],
+                    "package": pk[1],
+                    "versions": [{"version": e["version"], "yanked_day": e["yanked_day"]} for e in entries],
+                }
+                for pk, entries in sorted(self.releases.items())
+            ],
             "advisories": {
                 k: {
                     "advisory_id": a["advisory_id"],
+                    "ecosystem": a["ecosystem"],
                     "package": a["package"],
                     "ranges": [dict(r) for r in a["ranges"]],
                     "severity": a["severity"],
@@ -115,6 +148,7 @@ class State:
                 dep: {adv: dict(e) for adv, e in exps.items()}
                 for dep, exps in self.exposures.items()
             },
+            "freezes": {dep: [list(f) for f in fs] for dep, fs in self.freezes.items()},
             "plans": {
                 str(day): {
                     "day": p["day"],
@@ -144,18 +178,32 @@ class State:
         s.used_tokens = set(d["used_tokens"])
         s.deployments = {}
         for k, x in d["deployments"].items():
+            pk = {}
+            for e, p, v in x["packages"]:
+                if e not in ECOSYSTEMS:
+                    raise ValueError("ecosystem")
+                pk[(e, p)] = v
             s.deployments[k] = {
                 "team_id": x["team_id"],
                 "criticality": x["criticality"],
                 "windows": list(x["windows"]),
-                "packages": dict(x["packages"]),
+                "packages": pk,
                 "last_scan_day": x["last_scan_day"],
             }
-        s.releases = {k: list(v) for k, v in d["releases"].items()}
+        s.releases = {}
+        for r in d["releases"]:
+            if r["ecosystem"] not in ECOSYSTEMS:
+                raise ValueError("ecosystem")
+            s.releases[(r["ecosystem"], r["package"])] = [
+                {"version": v["version"], "yanked_day": v["yanked_day"]} for v in r["versions"]
+            ]
         s.advisories = {}
         for k, a in d["advisories"].items():
+            if a["ecosystem"] not in ECOSYSTEMS:
+                raise ValueError("ecosystem")
             s.advisories[k] = {
                 "advisory_id": a["advisory_id"],
+                "ecosystem": a["ecosystem"],
                 "package": a["package"],
                 "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in a["ranges"]],
                 "severity": a["severity"],
@@ -167,13 +215,19 @@ class State:
             dep: {adv: {"opened_day": e["opened_day"], "fix_by": e["fix_by"]} for adv, e in exps.items()}
             for dep, exps in d["exposures"].items()
         }
+        s.freezes = {dep: [[f[0], f[1], f[2]] for f in fs] for dep, fs in d["freezes"].items()}
         s.plans = {}
         for day, p in d["plans"].items():
             s.plans[int(day)] = {
                 "day": p["day"],
                 "slots": p["slots"],
                 "upgrades": [
-                    {"deployment_id": u["deployment_id"], "package": u["package"], "version": u["version"]}
+                    {
+                        "deployment_id": u["deployment_id"],
+                        "ecosystem": u["ecosystem"],
+                        "package": u["package"],
+                        "version": u["version"],
+                    }
                     for u in p["upgrades"]
                 ],
             }
@@ -188,6 +242,51 @@ class State:
             }
         s.rebuild_indexes()
         return s
+
+    @staticmethod
+    def from_stage1_dict(d):
+        """Rebuild a state from the state part of a stage-1 export: every package is in plain."""
+        v2 = {
+            "teams": d["teams"],
+            "feed_token": d["feed_token"],
+            "scanner_token": d["scanner_token"],
+            "ops_token": d["ops_token"],
+            "used_tokens": d["used_tokens"],
+            "deployments": {
+                k: {
+                    "team_id": x["team_id"],
+                    "criticality": x["criticality"],
+                    "windows": x["windows"],
+                    "packages": [["plain", p, v] for p, v in sorted(x["packages"].items())],
+                    "last_scan_day": x["last_scan_day"],
+                }
+                for k, x in d["deployments"].items()
+            },
+            "releases": [
+                {
+                    "ecosystem": "plain",
+                    "package": p,
+                    "versions": [{"version": v, "yanked_day": None} for v in vs],
+                }
+                for p, vs in sorted(d["releases"].items())
+            ],
+            "advisories": {
+                k: dict(a, ecosystem="plain") for k, a in d["advisories"].items()
+            },
+            "exposures": d["exposures"],
+            "freezes": {},
+            "plans": {
+                day: {
+                    "day": p["day"],
+                    "slots": p["slots"],
+                    "upgrades": [dict(u, ecosystem="plain") for u in p["upgrades"]],
+                }
+                for day, p in d["plans"].items()
+            },
+            "highest_day": d["highest_day"],
+            "idem": d["idem"],
+        }
+        return State.from_dict(v2)
 
 
 def state_from_reset(body):

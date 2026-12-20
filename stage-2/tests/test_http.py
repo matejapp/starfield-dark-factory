@@ -359,6 +359,22 @@ class DurabilityTest(Base):
         self.start()
         self.assertEqual(self.call("GET", "/summary", token="ops")[1], before[0])
 
+    def test_stored_responses_are_compact_and_replay_exactly(self):
+        self.post("/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed")
+        scan = {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        first = self.post("/deployments/d1/scans", scan, "scan", key="S1")
+        doc = self.call("GET", "/_test/export")[1]
+        rec = doc["state"]["idem"]["role:scanner"]["S1"]
+        self.assertEqual(set(rec), {"path", "body", "status", "z"})
+        self.assertEqual(len(rec["body"]), 64)  # a digest, not the request body
+        self.stop()
+        self.start()
+        self.assertEqual(self.post("/deployments/d1/scans", scan, "scan", key="S1"), first)
+        other = dict(scan, day=2)
+        r = self.post("/deployments/d1/scans", other, "scan", key="S1")
+        self.assertEqual((r[0], self.code(r)), (409, "idempotency_key_reuse"))
+        self.assertEqual(self.call("GET", "/_test/export")[1], doc)
+
     def test_import_rejects_foreign_documents(self):
         doc = self.call("GET", "/_test/export")[1]
         for bad in [{}, [], {"format": "x"}, dict(doc, hmac="0" * 64),

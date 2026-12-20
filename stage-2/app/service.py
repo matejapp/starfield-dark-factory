@@ -11,7 +11,8 @@ from urllib.parse import parse_qsl, unquote
 from . import versions as V
 from .journal import Journal
 from .state import (
-    ECOSYSTEMS, FORMAT, FORMAT_V1, ApiError, State, fix_offset, invalid, is_int, state_from_reset,
+    ECOSYSTEMS, FORMAT, FORMAT_V1, ApiError, State, digest, fix_offset, invalid, is_int, pack_resp,
+    state_from_reset, unpack_resp,
 )
 
 EXPORT_KEY = b"exposure-stage2-export-key-v2"
@@ -337,21 +338,22 @@ class Service:
                 elif k == "idem":
                     self._store_idem(e["caller"], e["key"], e["path"], e["body"], e["status"], e["resp"])
                 elif k == "op":
+                    # the response is recomputed: applying an operation is deterministic
                     try:
-                        self._apply(e["op"], e["args"], e.get("id"), e.get("upgrades"))
+                        status, resp, _ = self._apply(e["op"], e["args"], e.get("id"), e.get("upgrades"))
                     except ApiError:
-                        pass
+                        continue
                     i = e["idem"]
-                    self._store_idem(i["caller"], i["key"], i["path"], i["body"], i["status"], i["resp"])
+                    self._store_idem(i["caller"], i["key"], i["path"], i["body"], status, resp)
             except (KeyError, ValueError, TypeError):
                 continue
 
-    def _store_idem(self, caller, key, path, body, status, resp):
+    def _store_idem(self, caller, key, path, body_digest, status, resp):
         self.state.idem.setdefault(caller, {})[key] = {
             "path": path,
-            "body": body,
+            "body": body_digest,
             "status": status,
-            "resp": resp,
+            "z": pack_resp(resp),
         }
 
     # ---- entry point --------------------------------------------------
@@ -413,11 +415,11 @@ class Service:
             raise invalid("Idempotency-Key header of 1 to 200 characters required")
         cid = _caller_id(caller)
         sig = "%s %s" % (method, path)
-        canon = canonical(body)
+        canon = digest(canonical(body))
         rec = st.idem.get(cid, {}).get(idem_header)
         if rec is not None:
             if rec["path"] == sig and rec["body"] == canon:
-                return rec["status"], rec["resp"]
+                return rec["status"], unpack_resp(rec["z"])
             raise ApiError(409, "idempotency_key_reuse", "key already used for another request")
         try:
             if args["day"] < st.highest_day:
@@ -435,8 +437,7 @@ class Service:
             raise
         entry = {
             "k": "op", "op": op, "id": path_id, "args": args,
-            "idem": {"caller": cid, "key": idem_header, "path": sig, "body": canon,
-                     "status": status, "resp": resp},
+            "idem": {"caller": cid, "key": idem_header, "path": sig, "body": canon},
         }
         if upgrades is not None:
             entry["upgrades"] = upgrades
@@ -466,8 +467,10 @@ class Service:
                 return 204, None
             if method == "GET" and path == "/_test/export":
                 with self.lock:
-                    sd = self.state.to_dict()
-                    return 200, {"format": FORMAT, "state": sd, "hmac": _sign(sd)}
+                    text = canonical(self.state.to_dict())  # sorted keys: valid JSON and the signed text
+                    mac = hmac.new(EXPORT_KEY, text.encode("utf-8"), hashlib.sha256).hexdigest()
+                    body = '{"format":"%s","state":%s,"hmac":"%s"}' % (FORMAT, text, mac)
+                    return 200, Raw(body.encode("utf-8"), "application/json")
             if method == "POST" and path == "/_test/import":
                 doc = self._parse_body(raw_body)
                 try:

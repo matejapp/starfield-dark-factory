@@ -72,7 +72,7 @@ class Journal:
         tmp = self.path + ".tmp"
         with open(tmp, "wb") as f:
             for e in entries:
-                f.write(_dump(e))
+                f.write(e if isinstance(e, bytes) else _dump(e))  # bytes: an encoded line, newline included
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)

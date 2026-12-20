@@ -519,13 +519,20 @@ class Service:
                         raise ValueError("format")
                     sd = doc["state"]
                     key = {FORMAT: EXPORT_KEY, FORMAT_V2: EXPORT_KEY_V2, FORMAT_V1: EXPORT_KEY_V1}[fmt]
-                    if not isinstance(doc["hmac"], str) or not hmac.compare_digest(doc["hmac"], _sign(sd, key)):
+                    text = canonical(sd)
+                    mac = hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+                    if not isinstance(doc["hmac"], str) or not hmac.compare_digest(doc["hmac"], mac):
                         raise ValueError("hmac")
                     new = State.from_stage1_dict(sd) if fmt == FORMAT_V1 else State.from_dict(sd)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise invalid("not a document this service produced")
+                if fmt == FORMAT:
+                    # a stage-3 document is already the state's own text: journal it as it is
+                    snapshot = ('{"k":"snapshot","state":%s}\n' % text).encode("utf-8")
+                else:
+                    snapshot = {"k": "snapshot", "state": new.to_dict()}
                 with self.lock:
-                    self.journal.rewrite([{"k": "snapshot", "state": new.to_dict()}])
+                    self.journal.rewrite([snapshot])
                     self.state = new
                 return 204, None
         except ApiError as e:

@@ -5,7 +5,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .service import Service
+from .service import Raw, Service
 
 SERVICE = None
 
@@ -54,9 +54,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if isinstance(payload, Raw):
+            data, ctype = payload.data, payload.content_type
+        else:
+            data, ctype = json.dumps(payload, separators=(",", ":")).encode("utf-8"), "application/json"
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":

@@ -495,7 +495,10 @@ class _DState3:
     __slots__ = (
         "did", "dep", "pk_list", "pk_set", "current_keys", "current_texts",
         "upgrades", "posts", "state_id", "dep_ranges_cache", "pairs",
-        "pair_by_pk",
+        "pair_by_pk", "live_domains", "cur_reqs", "rev_cur", "no_fit",
+        "free_group_epoch", "ud_reqs", "struct_no_fit", "domain_cache",
+        "struct_touched", "struct_rev", "direct_zero", "root_cache",
+        "root_rev", "reverse_cand",
     )
 
     def __init__(self, did, dep, pk_list, current_keys, current_texts):
@@ -508,9 +511,23 @@ class _DState3:
         self.upgrades = {}  # pk -> (vkey, vtext)
         self.posts = dict(current_keys)
         self.state_id = 0
-        self.dep_ranges_cache = {}
+        self.dep_ranges_cache = None
         self.pairs = []
         self.pair_by_pk = {}
+        self.live_domains = {}
+        self.cur_reqs = None
+        self.rev_cur = None
+        self.no_fit = {}
+        self.free_group_epoch = 0
+        self.ud_reqs = None
+        self.struct_no_fit = set()
+        self.struct_touched = {}
+        self.struct_rev = {}
+        self.domain_cache = {}
+        self.direct_zero = set()
+        self.root_cache = {}
+        self.root_rev = {}
+        self.reverse_cand = {}
 
 
 class _Group3:
@@ -621,20 +638,6 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         if not mp:
             return _EMPTY
         return mp.get(key, _EMPTY)
-
-    # Reverse index: required package -> packages whose releases may require it.
-    reverse_targets = {}
-    for pk, mp in req_map.items():
-        targets = set()
-        for entries in mp.values():
-            for tgt, _lo, _hi, _valid in entries:
-                targets.add(tgt)
-        for tgt in targets:
-            bucket = reverse_targets.get(tgt)
-            if bucket is None:
-                reverse_targets[tgt] = {pk}
-            else:
-                bucket.add(pk)
 
     # Release specs per package: sorted by key, live releases only.
     rel_specs_cache = {}
@@ -782,6 +785,15 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             current_texts[pk] = text
         states[did] = _DState3(did, dep, pk_list, current_keys, current_texts)
 
+    states_by_pk = {}
+    for st in states.values():
+        for pk in st.pk_set:
+            bucket = states_by_pk.get(pk)
+            if bucket is None:
+                states_by_pk[pk] = [st]
+            else:
+                bucket.append(st)
+
     # Build eligible pairs with candidates and nets.
     pair_oid = 0
     for (did, pk), exp_list in exposure_groups.items():
@@ -866,6 +878,19 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         pair_oid += 1
         st.pairs.append(pair)
         st.pair_by_pk[pk] = pair
+        mp_c = req_map.get(pk)
+        if mp_c:
+            pk_set_st = st.pk_set
+            rc = st.reverse_cand
+            for vk_c, _vt_c, _net_c in cands:
+                for tgt_c in mp_c.get(vk_c, _EMPTY):
+                    tgt_pk = tgt_c[0]
+                    if tgt_pk in pk_set_st:
+                        bucket = rc.get(tgt_pk)
+                        if bucket is None:
+                            rc[tgt_pk] = {pk}
+                        else:
+                            bucket.add(pk)
 
     # Dynamic groups and option heap.
     groups_by_pk = {}
@@ -875,7 +900,103 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
     gid_counter = 0
     upgrades = []
     plan_groups = set()
+    plan_groups_by_pk = {}
+    plan_groups_version = 0
     used_slots = 0
+    fr_dirty_pairs = set()
+    fr_heap = []
+    recheck_states = set()
+    info_list = []
+    exp_by_state = {}
+    exp_aid_idx = {}
+    pending = set()
+    pending_heap = []
+
+    def fr_enqueue(st, pk):
+        key = (st, pk)
+        if key not in fr_dirty_pairs:
+            fr_dirty_pairs.add(key)
+            heapq.heappush(fr_heap, (st.did, pk, st))
+
+    def enqueue_fr(st, affected):
+        for q in affected:
+            if q in st.pair_by_pk:
+                fr_enqueue(st, q)
+
+    def ensure_current_reqs(st):
+        if st.cur_reqs is not None:
+            return
+        cur_reqs = {}
+        rev = {}
+        for P in st.pk_list:
+            rl = reqs_of(P, st.current_keys[P])
+            cur_reqs[P] = rl
+            for tgt, lo, hi, valid in rl:
+                if tgt in st.pk_set:
+                    bucket = rev.get(tgt)
+                    if bucket is None:
+                        rev[tgt] = [(P, lo, hi, valid)]
+                    else:
+                        bucket.append((P, lo, hi, valid))
+        st.cur_reqs = cur_reqs
+        st.rev_cur = rev
+
+    def get_ud_reqs(st):
+        cached = st.ud_reqs
+        if cached is not None and cached[0] == st.state_id:
+            return cached
+        ud_targets = {}
+        ud_out = []
+        for U, (uk, _ut) in st.upgrades.items():
+            rl = reqs_of(U, uk)
+            ud_out.extend(rl)
+            for tgt, lo, hi, valid in rl:
+                bucket = ud_targets.get(tgt)
+                if bucket is None:
+                    ud_targets[tgt] = [(lo, hi, valid)]
+                else:
+                    bucket.append((lo, hi, valid))
+        base_demands = set()
+        base_invalid = False
+        pk_set = st.pk_set
+        cur_keys = st.current_keys
+        posts = st.posts
+        for tgt, lo, hi, valid in ud_out:
+            if tgt in st.upgrades:
+                if not range_holds(lo, hi, posts[tgt], valid):
+                    base_invalid = True
+            elif tgt not in pk_set:
+                base_invalid = True
+            elif not range_holds(lo, hi, cur_keys[tgt], valid):
+                base_demands.add(tgt)
+        cached = (st.state_id, ud_targets, ud_out, base_demands, base_invalid)
+        st.ud_reqs = cached
+        return cached
+
+    def add_plan_group(pk, vkey):
+        nonlocal plan_groups_version
+        if (pk, vkey) in plan_groups:
+            return False
+        plan_groups.add((pk, vkey))
+        gm = plan_groups_by_pk.get(pk)
+        if gm is None:
+            plan_groups_by_pk[pk] = {vkey: True}
+        else:
+            gm[vkey] = True
+        plan_groups_version += 1
+        for st in states_by_pk.get(pk, ()):
+            st.free_group_epoch += 1
+            if pk in st.pair_by_pk:
+                fr_enqueue(st, pk)
+            if st.no_fit:
+                amap = exp_aid_idx.get(st)
+                if amap:
+                    for aid in list(st.no_fit):
+                        idx = amap.get(aid)
+                        if idx is not None and idx not in pending:
+                            pending.add(idx)
+                            heapq.heappush(pending_heap, idx)
+        return True
 
     def get_group(pk, vkey, vtext):
         nonlocal gid_counter
@@ -952,32 +1073,42 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         dirty_plain.clear()
 
     def get_dep_ranges(st, target_pk):
-        cached = st.dep_ranges_cache.get(target_pk, _MISSING)
-        if cached is not _MISSING:
-            return cached
-        lo_max = None
-        hi_min = None
-        ok = True
-        posts = st.posts
-        for P in st.pk_list:
-            for tgt, lo, hi, valid in reqs_of(P, posts[P]):
-                if tgt != target_pk:
+        cache = st.dep_ranges_cache
+        if cache is None:
+            cache = {}
+            posts = st.posts
+            pk_set = st.pk_set
+            req_map_get = req_map.get
+            empty = _EMPTY
+            for P in st.pk_list:
+                mp = req_map_get(P)
+                if not mp:
                     continue
-                if not valid:
-                    ok = False
-                    break
-                if lo is not None and (lo_max is None or lo > lo_max):
-                    lo_max = lo
-                if hi is not None and (hi_min is None or hi < hi_min):
-                    hi_min = hi
-                if lo_max is not None and hi_min is not None and not (lo_max < hi_min):
-                    ok = False
-                    break
-            if not ok:
-                break
-        result = (ok, lo_max, hi_min)
-        st.dep_ranges_cache[target_pk] = result
-        return result
+                for tgt, lo, hi, valid in mp.get(posts[P], empty):
+                    if tgt not in pk_set:
+                        continue
+                    cur = cache.get(tgt)
+                    if cur is None:
+                        if not valid:
+                            cache[tgt] = (False, None, None)
+                        else:
+                            cache[tgt] = (True, lo, hi)
+                    else:
+                        ok, lo_max, hi_min = cur
+                        if not ok:
+                            continue
+                        if not valid:
+                            cache[tgt] = (False, None, None)
+                            continue
+                        if lo is not None and (lo_max is None or lo > lo_max):
+                            lo_max = lo
+                        if hi is not None and (hi_min is None or hi < hi_min):
+                            hi_min = hi
+                        if lo_max is not None and hi_min is not None and not (lo_max < hi_min):
+                            ok = False
+                        cache[tgt] = (ok, lo_max, hi_min)
+            st.dep_ranges_cache = cache
+        return cache.get(target_pk, (True, None, None))
 
     def allowed_version(st, pk, vkey, dep_ranges):
         for tgt, lo, hi, valid in reqs_of(pk, vkey):
@@ -1004,14 +1135,40 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             targets = [
                 st.pair_by_pk[pk] for pk in only_pks if pk in st.pair_by_pk
             ]
+        if not targets:
+            return
+        posts = st.posts
+        req_map_get = req_map.get
         for p in targets:
             if p.used:
                 continue
             pk = p.pk
             dep_ranges = get_dep_ranges(st, pk)
+            dok, dlo, dhi = dep_ranges
+            mp = req_map_get(pk)
             allowed = []
             for vk, _vt, _net in p.cands:
-                allowed.append(allowed_version(st, pk, vk, dep_ranges))
+                ok = dok
+                if ok and dlo is not None and vk < dlo:
+                    ok = False
+                if ok and dhi is not None and not (vk < dhi):
+                    ok = False
+                if ok and mp:
+                    for tgt, lo, hi, valid in mp.get(vk, _EMPTY):
+                        if not valid:
+                            ok = False
+                            break
+                        tkey = posts.get(tgt)
+                        if tkey is None:
+                            ok = False
+                            break
+                        if lo is not None and tkey < lo:
+                            ok = False
+                            break
+                        if hi is not None and not (tkey < hi):
+                            ok = False
+                            break
+                allowed.append(ok)
             best_idx = 0
             best_net = p.cands[0][2]
             for idx in range(1, len(p.cands)):
@@ -1068,17 +1225,32 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         st.upgrades[pk] = (vkey, vtext)
         st.posts[pk] = vkey
         st.state_id += 1
-        st.dep_ranges_cache = {}
+        st.dep_ranges_cache = None
+        st.no_fit.clear()
+        st.direct_zero.clear()
+        recheck_states.add(st)
+        rcand = st.root_rev.pop(pk, None)
+        if rcand:
+            for rkey in rcand:
+                entry = st.root_cache.get(rkey)
+                if entry is not None and pk in entry[1]:
+                    del st.root_cache[rkey]
+        cand = st.struct_rev.pop(pk, None)
+        if cand:
+            for aid in cand:
+                if aid in st.struct_no_fit:
+                    tset = st.struct_touched.get(aid)
+                    if tset is not None and pk in tset:
+                        st.struct_no_fit.discard(aid)
+                        st.struct_touched.pop(aid, None)
 
     def upgrade_and_affected(st, pk, vkey, vtext):
         old_key = st.posts.get(pk, st.current_keys.get(pk))
         state_set_upgrade(st, pk, vkey, vtext)
         affected = set()
-        rev = reverse_targets.get(pk)
+        rev = st.reverse_cand.get(pk)
         if rev:
-            for q in rev:
-                if q in st.pair_by_pk:
-                    affected.add(q)
+            affected.update(rev)
         if old_key is not None:
             for tgt, _lo, _hi, _valid in reqs_of(pk, old_key):
                 if tgt in st.pair_by_pk:
@@ -1105,11 +1277,6 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             p.plain_gen += 1
             dirty_plain.add(p)
 
-    for st in states.values():
-        if st.pairs:
-            recompute_state_pairs(st)
-    flush_heap()
-
     def run_greedy():
         nonlocal used_slots
         while used_slots < slots and heap:
@@ -1121,6 +1288,7 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
                 use_vk = p.plain_vkey
                 use_vt = p.plain_vtext
                 affected = upgrade_and_affected(p.state, p.pk, use_vk, use_vt)
+                enqueue_fr(p.state, affected)
                 mark_pair_used(p)
                 used_slots += 1
                 upgrades.append((p.did, p.eco, p.pkg, use_vt))
@@ -1160,12 +1328,13 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             g.taken = True
             g.gen += 1
             used_slots += 1
-            plan_groups.add((g.pk, g.vkey))
+            add_plan_group(g.pk, g.vkey)
             changed_states = {}
             for p, _net in chosen:
                 if p.used:
                     continue
                 affected = upgrade_and_affected(p.state, p.pk, g.vkey, g.vtext)
+                enqueue_fr(p.state, affected)
                 mark_pair_used(p)
                 bucket = changed_states.get(p.state)
                 if bucket is None:
@@ -1178,50 +1347,182 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             flush_heap()
 
     def run_free_riders():
-        for st in states.values():
-            changed = True
-            while changed:
-                changed = False
-                if not st.pairs:
+        while fr_heap:
+            _did, pk, st = heapq.heappop(fr_heap)
+            key = (st, pk)
+            if key not in fr_dirty_pairs:
+                continue
+            fr_dirty_pairs.remove(key)
+            p = st.pair_by_pk.get(pk)
+            if p is None or p.used or p.eco == "plain":
+                continue
+            gm = plan_groups_by_pk.get(pk)
+            if not gm:
+                continue
+            dep_ranges = get_dep_ranges(st, pk)
+            best = None
+            net_by_key = p.net_by_key
+            for vk in gm:
+                net = net_by_key.get(vk)
+                if net is None:
                     continue
-                for p in st.pairs:
-                    if p.used or p.eco == "plain":
-                        continue
-                    dep_ranges = None
-                    best = None
-                    for vk, vt, net in p.cands:
-                        if (p.pk, vk) not in plan_groups:
-                            continue
-                        if dep_ranges is None:
-                            dep_ranges = get_dep_ranges(st, p.pk)
-                        if not allowed_version(st, p.pk, vk, dep_ranges):
-                            continue
-                        if best is None or net > best[2] or (
-                            net == best[2] and vk < best[0]
-                        ):
-                            best = (vk, vt, net)
-                    if best is None:
-                        continue
-                    if not (used_slots < slots or best[2] > 0):
-                        continue
-                    vk, vt, _net = best
-                    affected = upgrade_and_affected(st, p.pk, vk, vt)
-                    mark_pair_used(p)
-                    recompute_state_pairs(st, affected)
-                    flush_heap()
-                    upgrades.append((p.did, p.eco, p.pkg, vt))
-                    changed = True
-                    break
+                if not allowed_version(st, pk, vk, dep_ranges):
+                    continue
+                if best is None or net > best[2] or (
+                    net == best[2] and vk < best[0]
+                ):
+                    best = (vk, p.text_by_key[vk], net)
+            if best is None:
+                continue
+            if not (used_slots < slots or best[2] > 0):
+                continue
+            vk, vt, _net = best
+            affected = upgrade_and_affected(st, pk, vk, vt)
+            mark_pair_used(p)
+            recompute_state_pairs(st, affected)
+            enqueue_fr(st, affected)
+            flush_heap()
+            upgrades.append((p.did, p.eco, p.pkg, vt))
 
     def live_domain(st, pk):
+        cached = st.live_domains.get(pk)
+        if cached is not None:
+            return cached
         keys, texts = release_specs(pk)
         cur = st.current_keys.get(pk)
         if cur is None:
-            return [], []
-        start = bisect_right(keys, cur)
-        return keys[start:], texts[start:]
+            res = ([], [])
+        else:
+            start = bisect_right(keys, cur)
+            res = (keys[start:], texts[start:])
+        st.live_domains[pk] = res
+        return res
+
+    def get_domain_data(st, pk):
+        dom = st.domain_cache.get(pk)
+        if dom is not None:
+            return dom
+        keysD, textsD = live_domain(st, pk)
+        m = len(keysD)
+        all_mask = (1 << m) - 1
+        base_valid = 0
+        mp = req_map.get(pk)
+        pk_set = st.pk_set
+        target_ranges = {}
+        if mp:
+            bit = 1
+            for vk in keysD:
+                rl = mp.get(vk, _EMPTY)
+                ok = True
+                for tgt, _lo, _hi, valid in rl:
+                    if not valid or tgt not in pk_set:
+                        ok = False
+                        break
+                if ok:
+                    base_valid |= bit
+                    for tgt, lo, hi, valid in rl:
+                        bucket = target_ranges.get(tgt)
+                        if bucket is None:
+                            target_ranges[tgt] = {(lo, hi, valid): bit}
+                        else:
+                            rkey = (lo, hi, valid)
+                            bucket[rkey] = bucket.get(rkey, 0) | bit
+                bit <<= 1
+        else:
+            base_valid = all_mask
+        dom = {
+            "keys": keysD,
+            "texts": textsD,
+            "all": all_mask,
+            "base_valid": base_valid,
+            "range_cache": {},
+            "req_cache": {},
+            "free_mask": 0,
+            "free_version": -1,
+            "ud_constraint_mask": 0,
+            "ud_constraint_epoch": -1,
+            "ud_out_mask": 0,
+            "ud_out_epoch": -1,
+            "closing_cache": {},
+            "target_ranges": target_ranges,
+        }
+        tset = {pk}
+        for tgt in target_ranges:
+            if tgt in pk_set:
+                tset.add(tgt)
+        dom["touch_set"] = frozenset(tset)
+        st.domain_cache[pk] = dom
+        return dom
+
+    def range_mask_for(dom, lo, hi, valid):
+        key = (lo, hi, valid)
+        cached = dom["range_cache"].get(key)
+        if cached is not None:
+            return cached
+        mask = 0
+        if valid:
+            bit = 1
+            for vk in dom["keys"]:
+                if (lo is None or not (vk < lo)) and (hi is None or vk < hi):
+                    mask |= bit
+                bit <<= 1
+        dom["range_cache"][key] = mask
+        return mask
+
+    def req_mask_for(dom, pk, tgt, tkey):
+        key = (tgt, tkey)
+        cached = dom["req_cache"].get(key)
+        if cached is not None:
+            return cached
+        mask = dom["all"]
+        bucket = dom["target_ranges"].get(tgt)
+        if bucket:
+            for (lo, hi, valid), vmask in bucket.items():
+                if not range_holds(lo, hi, tkey, valid):
+                    mask &= ~vmask
+        dom["req_cache"][key] = mask
+        return mask
+
+    def free_mask_for(dom, pk):
+        if pk[0] == "plain":
+            return 0
+        if dom["free_version"] != plan_groups_version:
+            mask = 0
+            bit = 1
+            for vk in dom["keys"]:
+                if (pk, vk) in plan_groups:
+                    mask |= bit
+                bit <<= 1
+            dom["free_mask"] = mask
+            dom["free_version"] = plan_groups_version
+        return dom["free_mask"]
 
     def find_fitting_set(st, exp, avail_slots):
+        aid = exp["advisory_id"]
+        if aid in st.struct_no_fit:
+            return None
+        rec = st.no_fit.get(aid)
+        if rec is not None and rec[0] == st.free_group_epoch and avail_slots <= rec[1]:
+            return None
+        slot_pruned = [False]
+        touched = set()
+        sol = _find_fitting_set_uncached(st, exp, avail_slots, slot_pruned, touched)
+        if sol is None:
+            if not slot_pruned[0]:
+                st.struct_no_fit.add(aid)
+                st.struct_touched[aid] = frozenset(touched)
+                for q in touched:
+                    bucket = st.struct_rev.get(q)
+                    if bucket is None:
+                        st.struct_rev[q] = {aid}
+                    else:
+                        bucket.add(aid)
+                st.no_fit.pop(aid, None)
+            elif rec is None or rec[0] != st.free_group_epoch or avail_slots > rec[1]:
+                st.no_fit[aid] = (st.free_group_epoch, avail_slots)
+        return sol
+
+    def _find_fitting_set_uncached(st, exp, avail_slots, slot_pruned, touched):
         pk0 = (exp["ecosystem"], exp["package"])
         if pk0 not in st.pk_set:
             return None
@@ -1236,6 +1537,12 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         if a is None:
             return None
         aranges = data["adv_parsed"][a]
+        ensure_current_reqs(st)
+        cur_reqs = st.cur_reqs
+        rev_cur = st.rev_cur
+        _ud_state, ud_target_ranges, ud_out, ud_base_demands, ud_base_invalid = get_ud_reqs(st)
+        if ud_base_invalid:
+            return None
 
         def in_adv(key):
             for lo, hi in aranges:
@@ -1247,92 +1554,275 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         pk_list = st.pk_list
         pk_set = st.pk_set
         U_d = st.upgrades
+        no_cost = avail_slots >= len(pk_list)
 
-        def post_key(pk, S):
-            up = U_d.get(pk)
-            if up is not None:
-                return up[0]
-            val = S.get(pk)
-            if val is not None:
-                return val[0]
-            return cur_keys[pk]
+        touched_ref = [touched]
 
-        def cost_of(S):
-            c = 0
-            for pk, (vk, _vt) in S.items():
-                if pk[0] == "plain" or (pk, vk) not in plan_groups:
-                    c += 1
-            return c
+        def touch_dom(q, dom):
+            touched_ref[0].update(dom["touch_set"])
 
-        def constraints_on(pk, S):
-            ranges = []
-            for U, (uk, _ut) in U_d.items():
-                for tgt, lo, hi, valid in reqs_of(U, uk):
-                    if tgt == pk:
-                        ranges.append((lo, hi, valid))
-            for U, (uk, _ut) in S.items():
-                for tgt, lo, hi, valid in reqs_of(U, uk):
-                    if tgt == pk:
-                        ranges.append((lo, hi, valid))
-            return ranges
+        dom0 = get_domain_data(st, pk0)
+        touch_dom(pk0, dom0)
+        closing_mask = dom0["closing_cache"].get(aid)
+        if closing_mask is None:
+            closing_mask = 0
+            bit = 1
+            for vk in dom0["keys"]:
+                if not in_adv(vk):
+                    closing_mask |= bit
+                bit <<= 1
+            dom0["closing_cache"][aid] = closing_mask
+
+        # Quick initial candidate mask (S empty) before building the search
+        # closures, so exposures that cannot start a set reject cheaply.
+        epoch0 = st.state_id
+        im = dom0["base_valid"]
+        if not im:
+            return None
+        if dom0["ud_constraint_epoch"] != epoch0:
+            cm = dom0["all"]
+            cached = ud_target_ranges.get(pk0)
+            if cached:
+                for lo, hi, valid in cached:
+                    cm &= range_mask_for(dom0, lo, hi, valid)
+                    if not cm:
+                        break
+            dom0["ud_constraint_mask"] = cm
+            dom0["ud_constraint_epoch"] = epoch0
+        im &= dom0["ud_constraint_mask"] & closing_mask
+        if not im:
+            return None
+        if dom0["ud_out_epoch"] != epoch0:
+            om = dom0["all"]
+            for tgt, (tkey, _tt) in U_d.items():
+                if tgt != pk0:
+                    om &= req_mask_for(dom0, pk0, tgt, tkey)
+                    if not om:
+                        break
+            dom0["ud_out_mask"] = om
+            dom0["ud_out_epoch"] = epoch0
+        im &= dom0["ud_out_mask"]
+        if not im:
+            return None
+        if not no_cost:
+            if pk0[0] == "plain":
+                if avail_slots < 1:
+                    slot_pruned[0] = True
+                    return None
+            elif avail_slots <= 0:
+                free = free_mask_for(dom0, pk0)
+                if im & ~free:
+                    slot_pruned[0] = True
+                im &= free
+                if not im:
+                    return None
+        init_cands = []
+        keys0 = dom0["keys"]
+        texts0 = dom0["texts"]
+        while im:
+            lsb = im & -im
+            idx = lsb.bit_length() - 1
+            init_cands.append((keys0[idx], texts0[idx]))
+            im ^= lsb
+
+        def direct_lower_bound(v0, c0):
+            key = (pk0, v0)
+            if key in st.direct_zero:
+                return 0
+            res = _direct_lower_bound(v0, c0)
+            if res == 0:
+                st.direct_zero.add(key)
+            return res
+
+        def _direct_lower_bound(v0, c0):
+            # Cheap admissible lower bound using candidate masks: P0 plus
+            # packages its target release forces to upgrade, and current
+            # packages whose requirement on P0 would break.
+            forced = {}
+            for tgt, lo, hi, valid in reqs_of(pk0, v0):
+                if not valid or tgt not in pk_set:
+                    return 0
+                up = U_d.get(tgt)
+                if up is not None:
+                    if not range_holds(lo, hi, up[0], valid):
+                        return 0
+                    continue
+                if range_holds(lo, hi, cur_keys[tgt], valid):
+                    continue
+                domq = get_domain_data(st, tgt)
+                touch_dom(tgt, domq)
+                m = domq["base_valid"]
+                if m:
+                    m &= range_mask_for(domq, lo, hi, valid)
+                entry = forced.get(tgt)
+                if entry is None:
+                    if not m:
+                        return 0
+                    forced[tgt] = [domq, m]
+                else:
+                    entry[1] &= m
+                    if not entry[1]:
+                        return 0
+            for P, lo, hi, valid in rev_cur.get(pk0, ()):
+                if P in U_d:
+                    continue
+                if not range_holds(lo, hi, v0, valid):
+                    domP = get_domain_data(st, P)
+                    touch_dom(P, domP)
+                    m = domP["base_valid"] & req_mask_for(domP, P, pk0, v0)
+                    if not m:
+                        return 0
+                    entry = forced.get(P)
+                    if entry is None:
+                        forced[P] = [domP, m]
+                    else:
+                        entry[1] &= m
+                        if not entry[1]:
+                            return 0
+            if no_cost:
+                return 1
+            total = c0
+            for q, (domq, mask) in forced.items():
+                if q[0] == "plain":
+                    min_cost = 1
+                else:
+                    min_cost = 0 if (mask & free_mask_for(domq, q)) else 1
+                total += min_cost
+                if total > avail_slots:
+                    slot_pruned[0] = True
+                    return 2
+            return 1
+
+        filtered_init = []
+        for vk, vt in init_cands:
+            if no_cost:
+                addcost = 0
+            else:
+                addcost = 1 if (pk0[0] == "plain" or (pk0, vk) not in plan_groups) else 0
+            if direct_lower_bound(vk, addcost) == 1:
+                filtered_init.append((vk, vt, addcost))
+        if not filtered_init:
+            return None
+        init_cands = filtered_init
 
         def feasible_candidates(S, pk, base_cost):
-            keysD, textsD = live_domain(st, pk)
-            if not keysD:
+            dom = get_domain_data(st, pk)
+            touch_dom(pk, dom)
+            mask = dom["base_valid"]
+            if not mask:
                 return []
-            cons = constraints_on(pk, S)
-            out = []
-            for idx in range(len(keysD)):
-                vk = keysD[idx]
-                vt = textsD[idx]
-                if pk == pk0 and in_adv(vk):
-                    continue
-                ok = True
-                for lo, hi, valid in cons:
-                    if not range_holds(lo, hi, vk, valid):
-                        ok = False
-                        break
-                if not ok:
-                    continue
-                for tgt, lo, hi, valid in reqs_of(pk, vk):
-                    if not valid or tgt not in pk_set:
-                        ok = False
-                        break
-                    if tgt in U_d or tgt in S:
-                        if not range_holds(lo, hi, post_key(tgt, S), valid):
-                            ok = False
+            epoch = st.state_id
+            if dom["ud_constraint_epoch"] != epoch:
+                cm = dom["all"]
+                cached = ud_target_ranges.get(pk)
+                if cached:
+                    for lo, hi, valid in cached:
+                        cm &= range_mask_for(dom, lo, hi, valid)
+                        if not cm:
                             break
-                if not ok:
+                dom["ud_constraint_mask"] = cm
+                dom["ud_constraint_epoch"] = epoch
+            mask &= dom["ud_constraint_mask"]
+            if not mask:
+                return []
+            mp_by = req_map.get
+            if pk == pk0:
+                mask &= closing_mask
+                if not mask:
+                    return []
+            if dom["ud_out_epoch"] != epoch:
+                om = dom["all"]
+                for tgt, (tkey, _tt) in U_d.items():
+                    if tgt != pk:
+                        om &= req_mask_for(dom, pk, tgt, tkey)
+                        if not om:
+                            break
+                dom["ud_out_mask"] = om
+                dom["ud_out_epoch"] = epoch
+            mask &= dom["ud_out_mask"]
+            if not mask:
+                return []
+            for U, (uk, _ut) in S.items():
+                if U != pk:
+                    mask &= req_mask_for(dom, pk, U, uk)
+                    if not mask:
+                        return []
+                mp = mp_by(U)
+                if not mp:
                     continue
-                addcost = 1 if (pk[0] == "plain" or (pk, vk) not in plan_groups) else 0
-                if base_cost + addcost > avail_slots:
-                    continue
-                out.append((vk, vt))
+                for tgt, lo, hi, valid in mp.get(uk, _EMPTY):
+                    if tgt == pk:
+                        mask &= range_mask_for(dom, lo, hi, valid)
+                        if not mask:
+                            return []
+            if not no_cost:
+                if base_cost > avail_slots:
+                    slot_pruned[0] = True
+                    return []
+                if pk[0] == "plain":
+                    if base_cost + 1 > avail_slots:
+                        slot_pruned[0] = True
+                        return []
+                else:
+                    if base_cost >= avail_slots:
+                        free = free_mask_for(dom, pk)
+                        if mask & ~free:
+                            slot_pruned[0] = True
+                        mask &= free
+                        if not mask:
+                            return []
+            keysD = dom["keys"]
+            textsD = dom["texts"]
+            out = []
+            append = out.append
+            while mask:
+                lsb = mask & -mask
+                idx = lsb.bit_length() - 1
+                append((keysD[idx], textsD[idx]))
+                mask ^= lsb
             return out
 
         def analyze(S):
-            post = {}
-            for pk in pk_list:
-                post[pk] = post_key(pk, S)
             demands = set()
-            upgraded = list(U_d) + list(S)
-            for U in upgraded:
-                ukey = post[U]
-                for tgt, lo, hi, valid in reqs_of(U, ukey):
-                    if not valid or tgt not in post:
+            for tgt in ud_base_demands:
+                if tgt not in S:
+                    demands.add(tgt)
+            mp_by = req_map.get
+            for U, (uk, _ut) in S.items():
+                mpU = mp_by(U)
+                if not mpU:
+                    continue
+                for tgt, lo, hi, valid in mpU.get(uk, _EMPTY):
+                    if tgt in U_d or tgt in S:
+                        continue
+                    pt = cur_keys.get(tgt)
+                    if pt is None:
                         return False, None
-                    if not range_holds(lo, hi, post[tgt], valid):
+                    if not valid or lo is not None and pt < lo or hi is not None and not (pt < hi):
                         if tgt in U_d or tgt in S:
                             return False, None
                         demands.add(tgt)
-                for P in pk_list:
-                    for tgt, lo, hi, valid in reqs_of(P, post[P]):
-                        if tgt != U:
-                            continue
-                        if not range_holds(lo, hi, ukey, valid):
-                            if P in U_d or P in S:
-                                return False, None
-                            demands.add(P)
+            for U in U_d:
+                uk = U_d[U][0]
+                rev = rev_cur.get(U)
+                if not rev:
+                    continue
+                for P, lo, hi, valid in rev:
+                    touched_ref[0].add(P)
+                    if P in U_d or P in S:
+                        continue
+                    if not valid or lo is not None and uk < lo or hi is not None and not (uk < hi):
+                        demands.add(P)
+            for U, (uk, _ut) in S.items():
+                rev = rev_cur.get(U)
+                if not rev:
+                    continue
+                for P, lo, hi, valid in rev:
+                    touched_ref[0].add(P)
+                    if P in U_d or P in S:
+                        continue
+                    if not valid or lo is not None and uk < lo or hi is not None and not (uk < hi):
+                        demands.add(P)
             return True, demands
 
         best_sol = None
@@ -1362,39 +1852,95 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
                             best_sol = dict(S)
                             best_key = tk
                 return
-            if best_sol is not None and len(S) + 1 > best_size:
+            if best_sol is not None and len(S) + len(demands) > best_size:
                 return
-            if cur_cost > avail_slots:
+            if not no_cost and cur_cost > avail_slots:
+                slot_pruned[0] = True
                 return
             chosen_pk = None
             chosen_cands = None
+            extra_min = 0
             for pk in demands:
                 if pk in U_d or pk in S:
                     continue
                 cands = feasible_candidates(S, pk, cur_cost)
                 if not cands:
                     return
+                if not no_cost:
+                    if pk[0] == "plain":
+                        mc = 1
+                    else:
+                        gm = plan_groups_by_pk.get(pk)
+                        mc = 0 if (gm and any(vk in gm for vk, _vt in cands)) else 1
+                    extra_min += mc
                 if chosen_cands is None or len(cands) < len(chosen_cands):
                     chosen_pk = pk
                     chosen_cands = cands
-                    if len(cands) == 1:
-                        break
             if chosen_pk is None:
                 return
+            if not no_cost and cur_cost + extra_min > avail_slots:
+                slot_pruned[0] = True
+                return
             for vk, vt in chosen_cands:
-                addcost = 1 if (
-                    chosen_pk[0] == "plain" or (chosen_pk, vk) not in plan_groups
-                ) else 0
+                if no_cost:
+                    addcost = 0
+                else:
+                    addcost = 1 if (
+                        chosen_pk[0] == "plain" or (chosen_pk, vk) not in plan_groups
+                    ) else 0
                 S[chosen_pk] = (vk, vt)
                 dfs(S, cur_cost + addcost)
                 del S[chosen_pk]
 
-        init_cands = feasible_candidates({}, pk0, 0)
-        for vk, vt in init_cands:
-            addcost = 1 if (pk0[0] == "plain" or (pk0, vk) not in plan_groups) else 0
-            S = {pk0: (vk, vt)}
-            dfs(S, addcost)
-        return best_sol
+        overall_sol = None
+        overall_size = None
+        overall_key = None
+        root_cache = st.root_cache
+        root_rev = st.root_rev
+        for vk, vt, addcost in init_cands:
+            root_sol = None
+            if no_cost:
+                rkey = (pk0, vk)
+                cached_root = root_cache.get(rkey)
+                if cached_root is not None:
+                    root_sol = cached_root[0]
+                    touched.update(cached_root[1])
+                else:
+                    best_sol = None
+                    best_size = None
+                    best_key = None
+                    root_tset = set()
+                    touched_ref[0] = root_tset
+                    dfs({pk0: (vk, vt)}, addcost)
+                    touched_ref[0] = touched
+                    touched.update(root_tset)
+                    root_sol = best_sol
+                    ftset = frozenset(root_tset)
+                    root_cache[rkey] = (root_sol, ftset)
+                    for q in ftset:
+                        bucket = root_rev.get(q)
+                        if bucket is None:
+                            root_rev[q] = {rkey}
+                        else:
+                            bucket.add(rkey)
+            else:
+                best_sol = None
+                best_size = None
+                best_key = None
+                dfs({pk0: (vk, vt)}, addcost)
+                root_sol = best_sol
+            if root_sol is not None:
+                sz = len(root_sol)
+                if overall_sol is None or sz < overall_size:
+                    overall_sol = root_sol
+                    overall_size = sz
+                    overall_key = tie_key(root_sol)
+                elif sz == overall_size:
+                    tk = tie_key(root_sol)
+                    if tk < overall_key:
+                        overall_sol = root_sol
+                        overall_key = tk
+        return overall_sol
 
     def exposure_weight(exp):
         dep = deployments.get(exp["deployment_id"])
@@ -1408,6 +1954,11 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             factor *= 5
         return dep["criticality"] * adv["severity"] * factor
 
+    for st in states.values():
+        if st.pairs:
+            recompute_state_pairs(st)
+    flush_heap()
+
     run_greedy()
     run_free_riders()
 
@@ -1415,38 +1966,64 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
         exposures,
         key=lambda e: (-exposure_weight(e), e["deployment_id"], e["advisory_id"]),
     )
+    for exp in ordered_exposures:
+        st = states.get(exp["deployment_id"])
+        if st is None:
+            continue
+        if st.dep.get("frozen") or day % 7 not in st.dep["windows"]:
+            continue
+        pk0 = (exp["ecosystem"], exp["package"])
+        if pk0 not in st.pk_set:
+            continue
+        aid = exp["advisory_id"]
+        if advisories.get(aid) is None:
+            continue
+        idx = len(info_list)
+        info_list.append((st, pk0, aid, exp))
+        bucket = exp_by_state.get(st)
+        if bucket is None:
+            exp_by_state[st] = [idx]
+        else:
+            bucket.append(idx)
+        amap = exp_aid_idx.get(st)
+        if amap is None:
+            exp_aid_idx[st] = {aid: idx}
+        else:
+            amap[aid] = idx
+        if pk0 not in st.upgrades:
+            pending.add(idx)
+            heapq.heappush(pending_heap, idx)
+    recheck_states.clear()
+
+    def flush_recheck():
+        while recheck_states:
+            st = recheck_states.pop()
+            for idx in exp_by_state.get(st, ()):
+                if idx in pending:
+                    continue
+                info = info_list[idx]
+                if info[1] in st.upgrades or info[2] in st.struct_no_fit:
+                    continue
+                pending.add(idx)
+                heapq.heappush(pending_heap, idx)
 
     while True:
         avail_slots = slots - used_slots
         chosen_sol = None
         chosen_st = None
-        for exp in ordered_exposures:
-            st = states.get(exp["deployment_id"])
-            if st is None:
+        while pending_heap:
+            idx = heapq.heappop(pending_heap)
+            if idx not in pending:
                 continue
-            if st.dep.get("frozen") or day % 7 not in st.dep["windows"]:
-                continue
-            pk0 = (exp["ecosystem"], exp["package"])
-            if pk0 not in st.pk_set:
-                continue
-            adv = advisories.get(exp["advisory_id"])
-            if adv is None:
-                continue
-            data = get_package_data(pk0)
-            a = data["adv_index"].get(exp["advisory_id"])
-            if a is None:
-                continue
-            aranges = data["adv_parsed"][a]
-            post = st.posts[pk0]
-            inside = False
-            for lo, hi in aranges:
-                if (lo is None or post >= lo) and (hi is None or post < hi):
-                    inside = True
-                    break
-            if not inside:
-                continue  # the plan already closes this exposure
+            pending.remove(idx)
+            st, pk0, aid, exp = info_list[idx]
             if pk0 in st.upgrades:
-                continue  # already upgraded and still open; cannot upgrade again
+                continue
+            if aid in st.struct_no_fit:
+                continue
+            rec = st.no_fit.get(aid)
+            if rec is not None and rec[0] == st.free_group_epoch and avail_slots <= rec[1]:
+                continue
             sol = find_fitting_set(st, exp, avail_slots)
             if sol is not None:
                 chosen_sol = sol
@@ -1460,8 +2037,7 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             if pk[0] == "plain":
                 used_slots += 1
             else:
-                if (pk, vk) not in plan_groups:
-                    plan_groups.add((pk, vk))
+                if add_plan_group(pk, vk):
                     used_slots += 1
                 g = groups_by_pk.get(pk, {}).get(vk)
                 if g is not None and not g.taken:
@@ -1475,9 +2051,11 @@ def _make_plan_with_requires(day, slots, deployments, releases, advisories, expo
             if pair is not None and not pair.used:
                 mark_pair_used(pair)
         recompute_state_pairs(st, set_affected)
+        enqueue_fr(st, set_affected)
         flush_heap()
         run_greedy()
         run_free_riders()
+        flush_recheck()
 
     upgrades.sort(key=lambda item: (item[0], item[1], item[2]))
     return [

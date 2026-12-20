@@ -50,3 +50,8 @@ class DashboardPageTest(Base):
         self.assertNotIn("eval(", html)
         # the token never goes into a URL
         self.assertNotRegex(html, r"[?&]token=")
+
+    def test_token_is_sent_as_typed(self):
+        _, html = self.fetch()
+        self.assertNotIn(".trim(", html)
+        self.assertIn("tokenInput.value", html)

@@ -1,0 +1,24 @@
+{
+  "workspace": "merged from 2 PCs",
+  "sessions": 3,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 130,
+      "cache_write": 153663,
+      "cache_read": 6627727,
+      "output": 76084,
+      "first": "2026-12-19T22:34:34.224Z",
+      "last": "2026-12-19T23:14:00.422Z",
+      "sessions": 1
+    },
+    "claude-opus-5-5": {
+      "input": 1804,
+      "cache_write": 2369179,
+      "cache_read": 154287595,
+      "output": 508374,
+      "first": "2026-12-19T22:34:45.711Z",
+      "last": "2026-12-21T10:42:51.123Z",
+      "sessions": 2
+    }
+  }
+}

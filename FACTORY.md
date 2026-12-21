@@ -9,7 +9,7 @@ revision. After the dispatch message no human steers; the band builds each stage
 | Handle | Harness / model | Role |
 |---|---|---|
 | `coordinator` | Claude Code, `claude-opus-5-5`, effort high | Splits the stage into labelled work items (P0 stated rules, P1 implied cases, P3 speed), writes self-contained handoffs, watches seats for stalls, merges accepted work, is the only seat that pushes `main`. |
-| `implementer1` | OpenCode, DeepSeek (hosted API; exact id not recorded by the harness) | Small, well-specified, self-contained items (about 3 files). |
+| `implementer1` | OpenCode, DeepSeek, `5e6f7b5c-5048-46a2-bfeb-18199c18f01b` (hosted API) | Small, well-specified, self-contained items (about 3 files). |
 | `implementer2` | Claude Code, `claude-sonnet-5-5`, effort high | Medium and coupled items, integration, the trickiest module. |
 | `reviewer` | Claude Code, `claude-opus-5-5`, effort high | Writes acceptance checks from the requirements before code arrives, reviews the exact pushed commit in its own worktree, posts ACCEPT or REJECT with the hash. |
 
@@ -90,8 +90,11 @@ Final commit: see `git log -1` on `main` of this repository.
 | `claude-opus-5-5` | coordinator, reviewer | 508,374 | 154,287,595 | 2,369,179 |
 | `claude-sonnet-5-5` | implementer2 (stage 1 only on the machine counted) | 76,084 | 6,627,727 | 153,663 |
 
-Not counted: the OpenCode seats (DeepSeek) are not read by the harness, so their tokens are not
-in `usage.json`; the logs supplied for them were empty. They ran on the DeepSeek hosted API.
+The OpenCode seat (DeepSeek) is not read by the harness, so it is not in `usage.json`. Band's own
+usage archive on that machine (`band usage agents --json`, 4 sessions) reports 4,323,406 input,
+105,651 output (3,699 reasoning) and 61,768,536 cache-read tokens, about $60.17 at list prices.
+Its last recorded activity is 2026-12-17, so that figure includes practice runs before the
+official run and overstates the official spend; it is not split by stage.
 The `implementer2` figure covers only the machine whose log is included.
 
 ## Setting it up elsewhere
@@ -105,7 +108,5 @@ the mandates are the only instructions.
 
 ## Known limitations
 
-- Mandates still mention a third implementer seat that was not part of the submitted band; the
-  dispatch told the coordinator to ignore it.
-- DeepSeek seats are the least reliable and need the smallest items.
+- DeepSeek seat is the least reliable and needs the smallest items.
 - Speed work (P3) was deliberately capped; correctness against the spec was prioritised.

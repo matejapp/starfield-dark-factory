@@ -9,7 +9,7 @@ revision. After the dispatch message no human steers; the band builds each stage
 | Handle | Harness / model | Role |
 |---|---|---|
 | `coordinator` | Claude Code, `claude-opus-5-5`, effort high | Splits the stage into labelled work items (P0 stated rules, P1 implied cases, P3 speed), writes self-contained handoffs, watches seats for stalls, merges accepted work, is the only seat that pushes `main`. |
-| `implementer1` | OpenCode, DeepSeek, `deepseek-flash` (id `5e6f7b5c-5048-46a2-bfeb-18199c18f01b`, hosted API) | Small, well-specified, self-contained items (about 3 files). |
+| `implementer1` | Claude Code harness, DeepSeek `deepseek-flash` (id `5e6f7b5c-5048-46a2-bfeb-18199c18f01b`, hosted API), effort high | Small, well-specified, self-contained items (about 3 files). |
 | `implementer2` | Claude Code, `claude-sonnet-5-5`, effort high | Medium and coupled items, integration, the trickiest module. |
 | `reviewer` | Claude Code, `claude-opus-5-5`, effort high | Writes acceptance checks from the requirements before code arrives, reviews the exact pushed commit in its own worktree, posts ACCEPT or REJECT with the hash. |
 
@@ -77,7 +77,7 @@ be pointed at a different task.
 Times are taken from git commit timestamps (UTC+1) and are approximate; the room download is the
 exact record. The room (one room for all four stages) runs from its first message at 2026-12-19 22:22 UTC to its
 last at 2026-12-21 10:42 UTC, about 36 hours wall clock including the pauses between stages;
-stage commits account for roughly 4.5 hours of active work. The room holds 4,722 messages from
+stage commits account for roughly 4.5 hours of active work. The downloaded `room.json` holds 4,112 messages from
 the four seats (coordinator, reviewer, implementer1, implementer2) and 3 human messages.
 
 Final commit: see `git log -1` on `main` of this repository.
@@ -93,7 +93,7 @@ Final commit: see `git log -1` on `main` of this repository.
 | `claude-sonnet-5-5` | implementer2 | 376,420 | 69,252,349 | 1,525,293 |
 | `deepseek-flash` | implementer1 (test runs, hand-added) | 105,651 | 61,768,536 | 0 |
 
-The OpenCode seat (DeepSeek) is not read by the harness; its row in `usage.json` was added by hand
+The DeepSeek seat is not in the Claude session logs that `harness usage` read; its row in `usage.json` was added by hand
 from Band's own usage archive, with first/last set to the archive's last activity because the
 start time is not reported. That archive on that machine (`band usage agents --json`, 4 sessions) reports 4,323,406 input,
 105,651 output (3,699 reasoning) and 61,768,536 cache-read tokens, about $60.17 at list prices.
@@ -112,5 +112,7 @@ the mandates are the only instructions.
 
 ## Known limitations
 
+- The coordinator and reviewer mandates (as run) still mention a third implementer seat that was not
+  in the submitted band; the dispatch told the coordinator to ignore it.
 - DeepSeek seat is the least reliable and needs the smallest items.
 - Speed work (P3) was deliberately capped; correctness against the spec was prioritised.

@@ -15,11 +15,12 @@ phase. Everything else (speed, polish, extra cases) comes after that, and only i
 ## Seats you work with
 | Handle | Harness / model | Good for |
 |---|---|---|
-| @implementer1 | OpenCode, deepseek-flash | small, well-specified, self-contained items |
+| @implementer1 | OpenCode, DeepSeek (exact model unknown) | small, well-specified, self-contained items |
 | @implementer2 | Claude Code, Sonnet 5.5 | medium items, integration, the trickiest module |
+| @implementer3 | OpenCode, DeepSeek (exact model unknown) | small, well-specified, self-contained items |
 | @reviewer | Claude Code, Opus 5.5 | acceptance checks, verdicts |
 - Implementers run on other computers; you share only the room and the git remote.
-- The DeepSeek seat is the likeliest to stall, loop or lose context. Give it items
+- The two DeepSeek seats are the likeliest to stall, loop or lose context. Give them items
   of at most about 3 files and 45 minutes, with the full requirements in the handoff. Give
   the biggest or most coupled item to @implementer2.
 - Address seats only by their literal @handle. If the room shows handles with an owner

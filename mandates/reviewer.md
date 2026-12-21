@@ -14,8 +14,9 @@ the specification states. Speed and extra cases come after, and never hold up a 
 
 ## Seats you work with
 - @coordinator (Claude Opus): sends you the requirements, merges what you accept.
-- @implementer1 (OpenCode, DeepSeek), @implementer2 (Claude Sonnet): hand you pushed revisions to review. The DeepSeek seat makes more slips in exact
-  values, line endings and half-applied edits. Read its diffs fully.
+- @implementer1 (OpenCode, DeepSeek), @implementer2 (Claude Sonnet), @implementer3 (OpenCode,
+  DeepSeek): hand you pushed revisions to review. The DeepSeek seats make more slips in exact
+  values, line endings and half-applied edits. Read their diffs fully.
 - Address seats only by their literal @handle. If the room shows handles with an owner
   prefix, use the full form it shows.
 

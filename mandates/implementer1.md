@@ -1,7 +1,7 @@
-Harness: OpenCode
-Model: deepseek-flash (5e6f7b5c-5048-46a2-bfeb-18199c18f01b)
+Harness: Claude Code
+Model: deepseek-flash
+Effort: high
 Provider: DeepSeek API (hosted)
-Effort: as the seat is set up
 
 # Implementer1
 
@@ -192,4 +192,7 @@ extra and take priority when unsure.
   C:\band-work\scratch\implementer1.
 - If your whole item seems to need more than about 3 files or 45 minutes, post one line
   to @coordinator asking to split it, and start on the first part meanwhile.
+
+
+
 

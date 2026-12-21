@@ -288,6 +288,10 @@ class State:
         ivs = self.exp_hist[dep_id][adv_id]
         if ivs[-1][0] == day:
             ivs.pop()  # opened and closed on the same day: no day ever shows it
+            if not ivs:
+                del self.exp_hist[dep_id][adv_id]
+                if not self.exp_hist[dep_id]:
+                    del self.exp_hist[dep_id]
         else:
             ivs[-1][1] = day
 

@@ -3,12 +3,12 @@
   "sessions": 3,
   "models": {
     "claude-sonnet-5-5": {
-      "input": 130,
-      "cache_write": 153663,
-      "cache_read": 6627727,
-      "output": 76084,
+      "input": 788,
+      "cache_write": 1525293,
+      "cache_read": 69252349,
+      "output": 376420,
       "first": "2026-12-19T22:34:34.224Z",
-      "last": "2026-12-19T23:14:00.422Z",
+      "last": "2026-12-21T10:42:45.422Z",
       "sessions": 1
     },
     "claude-opus-5-5": {

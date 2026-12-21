@@ -89,12 +89,14 @@ Final commit: see `git log -1` on `main` of this repository.
 |---|---|---:|---:|---:|
 | `claude-opus-5-5` | coordinator, reviewer | 508,374 | 154,287,595 | 2,369,179 |
 | `claude-sonnet-5-5` | implementer2 | 376,420 | 69,252,349 | 1,525,293 |
+| `deepseek-flash` | implementer1 (test runs, hand-added) | 105,651 | 61,768,536 | 0 |
 
-The OpenCode seat (DeepSeek) is not read by the harness, so it is not in `usage.json`. Band's own
-usage archive on that machine (`band usage agents --json`, 4 sessions) reports 4,323,406 input,
+The OpenCode seat (DeepSeek) is not read by the harness; its row in `usage.json` was added by hand
+from Band's own usage archive, with first/last set to the archive's last activity because the
+start time is not reported. That archive on that machine (`band usage agents --json`, 4 sessions) reports 4,323,406 input,
 105,651 output (3,699 reasoning) and 61,768,536 cache-read tokens, about $60.17 at list prices.
-Its last recorded activity is 2026-12-17, so that figure includes practice runs before the
-official run and overstates the official spend; it is not split by stage.
+Its last recorded activity is 2026-12-17, so the figure covers the test runs before the
+official run and is not split by stage; it is included in full.
 The `implementer2` figure is the one seat session that ran from the first dispatch (2026-12-19 22:34 UTC) to the end of stage 4 (2026-12-21 10:42 UTC); earlier practice sessions are excluded.
 
 ## Setting it up elsewhere

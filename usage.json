@@ -1,6 +1,6 @@
 {
   "workspace": "merged from 2 PCs",
-  "sessions": 3,
+  "sessions": 7,
   "models": {
     "claude-sonnet-5-5": {
       "input": 788,
@@ -19,6 +19,15 @@
       "first": "2026-12-19T22:34:45.711Z",
       "last": "2026-12-21T10:42:51.123Z",
       "sessions": 2
+    },
+    "deepseek-flash": {
+      "input": 4323406,
+      "cache_write": 0,
+      "cache_read": 61768536,
+      "output": 105651,
+      "first": "2026-12-17T09:29:50.804Z",
+      "last": "2026-12-17T09:29:50.804Z",
+      "sessions": 4
     }
   }
 }

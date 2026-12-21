@@ -107,6 +107,9 @@ class State:
         self.flag_seq = {}  # advisory_id -> the sequence number of its exploited flag
         self.acc = {}  # (deployment_id, advisory_id) -> [(from, until, seq), ...]
         self.base_open = {}  # (deployment_id, advisory_id) -> opened_day, exposures open at the horizon
+        # deployment_id -> {advisory_id: [[opened_day, end_day], ...]}: exposures an imported document records as
+        # over by its horizon; they are part of the baseline and never recomputed
+        self.pre_exp = {}
         self.rebuild_indexes()
 
     # ---- derived data -------------------------------------------------
@@ -194,6 +197,7 @@ class State:
         self.dep_hist, self.scan_hist, self.pkg_hist, self.exp_hist = {}, {}, {}, {}
         self.adv_hist = {}
         self.base_open = {}
+        self.pre_exp = {}
         for adv_id, a in self.advisories.items():
             self.record_adv(adv_id, a["published_day"], a["ranges"], a["severity"], 0)
         for dep_id, d in self.deployments.items():
@@ -207,6 +211,64 @@ class State:
             self.exp_hist[dep_id] = {adv: [[e["opened_day"], None]] for adv, e in exps.items()}
             for adv, e in exps.items():
                 self.base_open[(dep_id, adv)] = e["opened_day"]
+
+    def load_history_v3(self, h):
+        """The history a stage-3 document carries: as_of may name any day from the document's own floor."""
+        self.seed_history()
+        floor = h["floor"]
+        if not is_int(floor) or floor < 0 or floor > self.highest_day:
+            raise ValueError("floor")
+        self.floor = floor
+        self.dep_hist = {}
+        for k, v in h["dep"].items():
+            if k not in self.deployments or not v:
+                raise ValueError("history")
+            self.dep_hist[k] = [(e[0], e[1], list(e[2])) for e in v]
+        if set(self.dep_hist) != set(self.deployments):
+            raise ValueError("history")
+        by_day = {}
+        for k, v in h["pkgs"].items():
+            if k not in self.deployments:
+                raise ValueError("history")
+            for eco, pkg, entries in v:
+                if eco not in ECOSYSTEMS:
+                    raise ValueError("ecosystem")
+                for day, ver in entries:
+                    by_day.setdefault(k, {}).setdefault(day, []).append((eco, pkg, ver))
+        self.scan_hist, self.pkg_hist = {}, {}
+        for k in set(h["scans"]) | set(by_day):
+            if k not in self.deployments:
+                raise ValueError("history")
+            days = sorted(h["scans"].get(k, ()))
+            changes = by_day.get(k, {})
+            sl = []
+            for day in sorted(set(days) | set(changes)):
+                diff = sorted(changes.get(day, ()), key=lambda x: (x[0], x[1]))
+                n = days.count(day) or 1
+                sl.append([day, 0, diff])
+                for _ in range(n - 1):
+                    sl.append([day, 0, []])
+            if sl:
+                self.scan_hist[k] = sl
+        self.exp_hist, self.pre_exp = {}, {}
+        for k, v in h["exp"].items():
+            if k not in self.deployments:
+                raise ValueError("history")
+            for adv, ivs in v:
+                if adv not in self.advisories:
+                    raise ValueError("history")
+                out = []
+                for start, opened, fix_by, end in ivs:
+                    out.append([opened, end])
+                    if end is not None:
+                        self.pre_exp.setdefault(k, {}).setdefault(adv, []).append([opened, end])
+                    elif self.base_open.get((k, adv)) != opened:
+                        raise ValueError("history")
+                if out:
+                    self.exp_hist.setdefault(k, {})[adv] = out
+        for (k, adv), opened in self.base_open.items():
+            if not any(iv[1] is None for iv in self.exp_hist.get(k, {}).get(adv, ())):
+                raise ValueError("history")
 
     def record_change(self, dep_id, day):
         d = self.deployments[dep_id]
@@ -351,6 +413,8 @@ class State:
                 ivs = self._pair_intervals(dep_id, adv_id, vlog, pk[0])
                 if ivs:
                     out[adv_id] = ivs
+        for adv_id, ivs in self.pre_exp.get(dep_id, {}).items():
+            out[adv_id] = [list(iv) for iv in ivs] + out.get(adv_id, [])
         return out
 
     def set_intervals(self, dep_id, intervals):
@@ -436,6 +500,8 @@ class State:
             "adv": {k: [list(e[:5]) for e in v] for k, v in self.adv_hist.items()},
             "acc": [[d, a, f, u, q] for (d, a), v in sorted(self.acc.items()) for f, u, q in v],
             "base": [[d, a, o] for (d, a), o in sorted(self.base_open.items())],
+            "pre": [[d, a, [list(iv) for iv in ivs]] for d, v in sorted(self.pre_exp.items())
+                    for a, ivs in sorted(v.items())],
         }
 
     def load_history(self, h):
@@ -490,6 +556,9 @@ class State:
         for d, a, f, u, q in h["acc"]:
             self.acc.setdefault((d, a), []).append((f, u, q))
         self.base_open = {(d, a): o for d, a, o in h["base"]}
+        self.pre_exp = {}
+        for d, a, ivs in h.get("pre", ()):
+            self.pre_exp.setdefault(d, {})[a] = [[iv[0], iv[1]] for iv in ivs]
 
     # ---- serialisation ------------------------------------------------
     def to_dict(self):
@@ -632,7 +701,9 @@ class State:
                 for key, r in keys.items()
             }
         s.rebuild_indexes()
-        if history and d.get("history") is not None:
+        if history == 3 and d.get("history") is not None:
+            s.load_history_v3(d["history"])
+        elif history is True and d.get("history") is not None:
             s.load_history(d["history"])
         else:
             s.seed_history()

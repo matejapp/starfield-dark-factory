@@ -2,10 +2,15 @@
 
 import hashlib
 import hmac as hm
+import importlib
+import importlib.util
 import json
+import os
 import random
 import shutil
+import sys
 import tempfile
+import unittest
 
 from app.service import Service, canonical
 from tests.test_http import CALLS, RESET, setUpModule, tearDownModule  # noqa: F401  (the fake planner)
@@ -455,9 +460,9 @@ class Direct:
 class Traffic:
     """Random requests; keeps those the service accepted, in order."""
 
-    def __init__(self, svc, seed, days=30, late=True, accept=True):
+    def __init__(self, svc, seed, days=30, late=True, accept=True, compat3=False):
         self.svc, self.rnd = svc, random.Random(seed)
-        self.days, self.late, self.accept = days, late, accept
+        self.days, self.late, self.accept, self.compat3 = days, late, accept, compat3
         self.log = []  # (method, path, body, token) of every accepted request, in order
         self.advs, self.n, self.nrel = [], 0, {}
         self.pool = ["libz", "app", "web", "db"]
@@ -490,8 +495,11 @@ class Traffic:
 
     def step(self, day):
         r = self.rnd
-        what = r.choice(["scan", "scan", "scan", "late", "late", "adv", "adv", "amend", "amend", "withdraw",
-                         "flag", "change", "accept"])
+        if self.compat3:  # what a stage-3 service knows
+            what = r.choice(["scan", "scan", "scan", "adv", "adv", "flag", "change"])
+        else:
+            what = r.choice(["scan", "scan", "scan", "late", "late", "adv", "adv", "amend", "amend", "withdraw",
+                             "flag", "change", "accept"])
         if what == "scan":
             self.send("/deployments/%s/scans" % r.choice(["d1", "d2"]), {"day": day, "packages": self.pkgs()}, "scan")
         elif what == "late" and self.late:
@@ -517,7 +525,7 @@ class Traffic:
             self.send("/advisories/%s/withdrawal" % r.choice(self.advs), {"day": day}, "feed")
         elif what == "flag" and self.advs:
             body = {"day": day}
-            if r.random() < 0.6:
+            if r.random() < 0.6 and not self.compat3:
                 body["since"] = r.randint(0, day)
             self.send("/advisories/%s/exploited" % r.choice(self.advs), body, "feed")
         elif what == "change":
@@ -733,3 +741,137 @@ class UpgradeFromStage3Test(S4Base):
             self.assertEqual(self.summary("?as_of=%d&known=%d" % (d, k)), v)
         r = self.late("d1", [("libz", "1.0.0")], 5)  # the floor survives the export
         self.assertEqual((r[0], r[1]["error"]["code"]), (409, "stale_time"))
+
+
+def load_stage3():
+    """The stage-3 service of this repository, as the package app3."""
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "stage-3", "app")
+    if not os.path.isdir(root):
+        return None
+    spec = importlib.util.spec_from_file_location("app3", os.path.join(root, "__init__.py"),
+                                                  submodule_search_locations=[root])
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["app3"] = mod
+    spec.loader.exec_module(mod)
+    return importlib.import_module("app3.service")
+
+
+def plain(x):
+    """A read as stage 3 shows it: without accepted_until."""
+    st, payload = x
+    if isinstance(payload, dict) and "exposures" in payload:
+        payload = dict(payload, exposures=[{k: v for k, v in e.items() if k != "accepted_until"}
+                                           for e in payload["exposures"]])
+    return st, payload
+
+
+class StageThreeHistoryTest(unittest.TestCase):
+    maxDiff = None
+    """A stage-3 document brings its own history: as_of answers from its floor, known and scans from its highest day."""
+
+    @staticmethod
+    def stage3_direct(s3):
+        a = Direct()
+        a.s.journal.close()
+        shutil.rmtree(a.dir, ignore_errors=True)
+        a.dir = tempfile.mkdtemp()
+        a.s = s3.Service(a.dir)
+        assert a.call("POST", "/_test/reset", RESET)[0] == 204
+        return a
+
+    def test_as_of_from_the_documents_history(self):
+        self.check(False)
+
+    def test_as_of_from_a_floor_the_document_brings(self):
+        self.check(True)
+
+    def check(self, via_v2):
+        s3 = load_stage3()
+        if s3 is None:
+            self.skipTest("no stage-3 directory")
+        for seed in range(41, 47):
+            a = self.stage3_direct(s3)
+            b = Direct()
+            try:
+                Traffic(a, seed, late=False, compat3=True).run()
+                if via_v2:
+                    # a stage-3 service that started from a stage-2 document: its floor is the highest day of it
+                    state = a.export()["state"]
+                    state.pop("history")
+                    text = canonical(state)
+                    mac = hm.new(b"exposure-stage2-export-key-v2", text.encode(), hashlib.sha256).hexdigest()
+                    a.close()
+                    a = self.stage3_direct(s3)
+                    self.assertEqual(a.call("POST", "/_test/import", {"format": "exposure-state-v2", "state": state,
+                                                                       "hmac": mac})[0], 204)
+                    self.assertGreater(a.s.state.floor, 0)
+                    t = Traffic(a, seed + 7, days=8, late=False, compat3=True)
+                    t.highest = a.s.state.highest_day
+                    t.advs = ["A%d" % i for i in range(3)]
+                    t.nrel = {p: 6 for p in t.pool}
+                    day = t.highest
+                    for step in range(48):
+                        if step % 6 == 0 and step:
+                            day += 1
+                        t.step(day)
+                hi = a.s.state.highest_day
+                want = {d: reads(a, d) for d in range(hi + 1)}
+                doc = a.export()
+                self.assertEqual(doc["format"], "exposure-state-v3")
+                self.assertEqual(b.call("POST", "/_test/import", doc)[0], 204)
+                self.assertEqual((b.s.state.floor, b.s.state.horizon), (a.s.state.floor, hi))
+                self.assertEqual(a.s.state.floor > 0, via_v2)
+                if via_v2:
+                    self.assertLess(b.s.state.floor, hi)
+                for d in range(hi + 1):
+                    got = reads(b, d)
+                    for k in want[d]:
+                        self.assertEqual(plain(got[k]), plain(want[d][k]), (seed, d, k))
+                self.assertEqual(b.call("GET", "/summary?as_of=%d" % (hi + 1), token="ops")[0], 422)
+                # known: from the highest day of the document
+                for d in range(hi + 1):
+                    self.assertEqual(b.call("GET", "/summary?as_of=%d&known=%d" % (d, hi), token="ops"),
+                                     b.call("GET", "/summary?as_of=%d" % d, token="ops"), (seed, d))
+                    if hi:
+                        self.assertEqual(b.call("GET", "/summary?as_of=%d&known=%d" % (d, hi - 1), token="ops")[0], 422)
+                        self.assertEqual(b.call("GET", "/exposures?as_of=%d&known=%d" % (d, hi - 1), token="ops")[0], 422)
+                # a scan before the highest day is stale, one on it is not
+                if hi:
+                    r = b.call("POST", "/deployments/d1/scans", {"day": hi - 1, "packages": []}, "scan", "x1")
+                    self.assertEqual((r[0], r[1]["error"]["code"]), (409, "stale_time"))
+                for svc in (a, b):
+                    self.assertEqual(svc.call("POST", "/deployments/d1/scans", {"day": hi, "packages": [
+                        {"package": "libz", "version": "1.2.0"}]}, "scan", "x2")[0], 200)
+                # the quarter continues in the same way on both services; every old day still reads the same
+                for svc in (a, b):
+                    t = Traffic(svc, seed + 100, days=6, late=False, compat3=True)
+                    t.highest = hi
+                    t.advs = ["A%d" % i for i in range(3)]
+                    t.nrel = {p: 6 for p in t.pool}
+                    day = hi
+                    for step in range(30):
+                        if step % 6 == 0 and step:
+                            day += 1
+                        t.step(day)
+                self.assertEqual(a.s.state.highest_day, b.s.state.highest_day)
+                for d in range(a.s.state.highest_day + 1):
+                    ra, rb = reads(a, d), reads(b, d)
+                    for k in ra:
+                        self.assertEqual(plain(rb[k]), plain(ra[k]), (seed, d, k))
+                # export and import of the stage-4 document keep the floor and the answers
+                ex = b.export()
+                self.assertEqual(ex["format"], "exposure-state-v4")
+                c = Direct()
+                try:
+                    self.assertEqual(c.call("POST", "/_test/import", ex)[0], 204)
+                    self.assertEqual(c.export(), ex)
+                    for d in range(a.s.state.highest_day + 1):
+                        self.assertEqual(reads(c, d), reads(b, d), (seed, d))
+                    b.s.journal.close()
+                    b.s = Service(b.dir)
+                    self.assertEqual(b.export(), ex)
+                finally:
+                    c.close()
+            finally:
+                a.close()
+                b.close()

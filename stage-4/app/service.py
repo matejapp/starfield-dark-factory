@@ -468,7 +468,7 @@ class Service:
             raise ApiError(409, "idempotency_key_reuse", "key already used for another request")
         try:
             # a scan may be up to 14 days late (and not before an import's floor); anything else may not be late
-            lowest = max(st.highest_day - 14, st.floor) if op == "scans" else st.highest_day
+            lowest = max(st.highest_day - 14, st.horizon or 0) if op == "scans" else st.highest_day
             if args["day"] < lowest:
                 raise ApiError(409, "stale_time", "day is lower than the lowest day this request may carry")
             status, resp, upgrades = self._apply(op, args, path_id, None)
@@ -534,7 +534,7 @@ class Service:
                     if fmt == FORMAT_V1:
                         new = State.from_stage1_dict(sd)
                     else:
-                        new = State.from_dict(sd, history=(fmt == FORMAT))  # older documents carry no usable history
+                        new = State.from_dict(sd, history=(True if fmt == FORMAT else 3 if fmt == FORMAT_V3 else False))
                 except (ValueError, KeyError, TypeError, AttributeError):
                     raise invalid("not a document this service produced")
                 if fmt == FORMAT:
@@ -674,7 +674,7 @@ class Service:
             return None
         if as_of is None:
             raise invalid("known needs as_of")
-        return self._day_param(params, "known", as_of)
+        return self._day_param(params, "known", max(as_of, self.state.horizon or 0))
 
     def _read(self, op, caller, path_id, qs, as_of=None):
         if op == "get_advisory":

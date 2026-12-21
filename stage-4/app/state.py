@@ -219,11 +219,19 @@ class State:
     def record_scan(self, dep_id, day, old, new):
         """A scan that comes last in the order: what it changed from the packages the deployment ran."""
         diff = self.diff(old, new)
+        log = self.pkg_log(dep_id)
         self.scan_hist.setdefault(dep_id, []).append([day, self.cur_seq, diff])
         if diff:
-            log = self.pkg_hist.setdefault(dep_id, {})
             for e, p, v in diff:
                 log.setdefault((e, p), []).append((day, self.cur_seq, v))
+
+    def pkg_log(self, dep_id):
+        """The per-package timeline of a deployment; built from its scans the first time it is needed."""
+        log = self.pkg_hist.get(dep_id)
+        if log is None:
+            sl = self.scan_hist.get(dep_id)
+            log = self.pkg_hist[dep_id] = self.build_pkg_log(sl) if sl else {}
+        return log
 
     def insert_scan(self, dep_id, day, new):
         """A late scan: put it in its place in the order, and rebuild the timeline of the deployment.
@@ -384,7 +392,7 @@ class State:
         return out
 
     def packages_at(self, dep_id, d):
-        return self.packages_in(self.pkg_hist.get(dep_id, {}), d)
+        return self.packages_in(self.pkg_log(dep_id), d)
 
     def severity_at(self, adv_id, d):
         log = self.adv_hist[adv_id]
@@ -464,7 +472,6 @@ class State:
                         raise ValueError("ecosystem")
                 sl.append([day, seq, [(e, p, ver) for e, p, ver in diff]])
             self.scan_hist[k] = sl
-            self.pkg_hist[k] = self.build_pkg_log(sl)
         self.exp_hist = {
             k: {adv: [[iv[0], iv[1]] for iv in ivs] for adv, ivs in v}
             for k, v in h["exp"].items()

@@ -1055,7 +1055,7 @@ class Service:
                 # a late scan: it changes what the deployment ran from its day until the next scan
                 dep["packages"] = st.insert_scan(path_id, args["day"], new)
                 dep["last_scan_day"] = max(dep["last_scan_day"] or 0, args["day"])
-                st.set_intervals(path_id, st.compute_intervals(path_id, st.pkg_hist[path_id]))
+                st.set_intervals(path_id, st.compute_intervals(path_id, st.pkg_log(path_id)))
                 return 200, {"deployment": self._dep_record(path_id)}, None
             st.record_scan(path_id, args["day"], dep["packages"], new)
             dep["packages"] = new

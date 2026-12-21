@@ -647,7 +647,7 @@ class OracleTest(PastBase):
                 st = a.s.state
                 for dep in ("d1", "d2"):
                     want = st.exp_hist.get(dep, {})
-                    got = st.compute_intervals(dep, st.pkg_hist.get(dep, {}))
+                    got = st.compute_intervals(dep, st.pkg_log(dep))
                     self.assertEqual(got, want, (seed, dep))
             finally:
                 a.close()

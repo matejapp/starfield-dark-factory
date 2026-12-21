@@ -80,7 +80,10 @@ last at 2026-12-21 10:42 UTC, about 36 hours wall clock including the pauses bet
 stage commits account for roughly 4.5 hours of active work. The downloaded `room.json` holds 4,112 messages from
 the four seats (coordinator, reviewer, implementer1, implementer2) and 3 human messages.
 
-Final commit: see `git log -1` on `main` of this repository.
+Stage 4 outcome: the reviewer's final check of main `95a5c84` (room.json, 2026-12-21 10:42 UTC) reports
+stages 1 to 4 passing in `--mode isolated` with "claimed stage: 4" on the shipped checks and 172 unit
+tests OK. Commits after `95a5c84` only add documentation, `usage.json`, `room.json` and the mandates as run;
+they do not touch `stage-1/` to `stage-4/`.
 
 ## Measured model spend
 

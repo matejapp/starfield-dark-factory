@@ -75,8 +75,10 @@ be pointed at a different task.
 | 4 | 2026-12-21 10:30 to 11:40 | amendments, withdrawals, since, late scans, known, acceptances, v4 export, stage-3 import |
 
 Times are taken from git commit timestamps (UTC+1) and are approximate; the room download is the
-exact record. Delivery time across the four stages was roughly 4.5 hours of active work, with
-pauses between stages.
+exact record. The room (one room for all four stages) runs from its first message at 2026-12-19 22:22 UTC to its
+last at 2026-12-21 10:42 UTC, about 36 hours wall clock including the pauses between stages;
+stage commits account for roughly 4.5 hours of active work. The room holds 4,722 messages from
+the four seats (coordinator, reviewer, implementer1, implementer2) and 3 human messages.
 
 Final commit: see `git log -1` on `main` of this repository.
 

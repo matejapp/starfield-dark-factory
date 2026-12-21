@@ -169,7 +169,7 @@ class ContractTest(Base):
         st, body = self.call("GET", "/exposures", token="ops")
         self.assertEqual(body, {"exposures": [{
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
-            "version": "1.0.0", "opened_day": 3, "fix_by": 33, "exploited": False, "overdue": False, "via": ["libz"]}], "has_more": False})
+            "version": "1.0.0", "opened_day": 3, "fix_by": 33, "exploited": False, "overdue": False, "via": ["libz"], "accepted_until": None}], "has_more": False})
         # summary: crit 3 * sev 75
         self.assertEqual(self.call("GET", "/summary", token="ops")[1],
                          {"day": 3, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 225})
@@ -563,7 +563,7 @@ class Stage2Test(Base):
         self.assertEqual(self.post("/releases", {"package": "libz", "version": "1.0.0", "day": 7}, "feed")[0], 409)
         # survives a restart, and a new export imports into a fresh data dir
         export = self.call("GET", "/_test/export")[1]
-        self.assertEqual(export["format"], "exposure-state-v3")
+        self.assertEqual(export["format"], "exposure-state-v4")
         self.stop()
         self.start()
         self.assertEqual(self.call("GET", "/summary", token="ops")[1]["day"], 7)
@@ -723,7 +723,7 @@ class Stage3RequiresTest(Base):
         before = self.call("GET", "/exposures", token="ops")[1]
         self.assertEqual(before["exposures"][0]["via"], ["app"])
         export = self.call("GET", "/_test/export")
-        self.assertEqual(export[1]["format"], "exposure-state-v3")
+        self.assertEqual(export[1]["format"], "exposure-state-v4")
         self.stop()
         self.start()
         self.assertEqual(self.call("GET", "/exposures", token="ops")[1], before)
@@ -751,7 +751,7 @@ class Stage3RequiresTest(Base):
         sig = hm.new(b"exposure-stage2-export-key-v2", text.encode(), hashlib.sha256).hexdigest()
         r = self.call("POST", "/_test/import", {"format": "exposure-state-v2", "state": json.loads(text), "hmac": sig})
         self.assertEqual(r[0], 204)
-        self.assertEqual(self.call("GET", "/_test/export")[1]["format"], "exposure-state-v3")
+        self.assertEqual(self.call("GET", "/_test/export")[1]["format"], "exposure-state-v4")
         self.assertEqual(self.rel("libz", "1.0.0")[1]["error"]["code"], "already_released")
         self.assertEqual(self.rel("app", "1.0.0", [self.req("libz")])[0], 201)
 

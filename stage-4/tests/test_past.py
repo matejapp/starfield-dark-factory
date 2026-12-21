@@ -72,7 +72,7 @@ class AsOfTest(PastBase):
             self.assertEqual(sm(d), zero(d))
         e2 = {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
               "version": "1.0.0", "opened_day": 2, "fix_by": 9, "exploited": False, "overdue": False,
-              "via": ["libz"]}
+              "via": ["libz"], "accepted_until": None}
         self.assertEqual(ex(2), [e2])
         self.assertEqual(ex(3), [e2])
         self.assertEqual(sm(2), {"day": 2, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 3 * 95})
@@ -389,7 +389,7 @@ class UpgradeTest(PastBase):
         # a stage-3 export of that state carries the floor, and survives a restart and another import
         snap = {d: (self.get("/summary?as_of=%d" % d)[1], self.exposures("?as_of=%d" % d)) for d in range(6, 10)}
         export = self.call("GET", "/_test/export")
-        self.assertEqual(export[1]["format"], "exposure-state-v3")
+        self.assertEqual(export[1]["format"], "exposure-state-v4")
         for round_ in range(2):
             self.stop()
             if round_ == 1:

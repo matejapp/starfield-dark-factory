@@ -19,6 +19,8 @@ class Server(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "exposure"
+    disable_nagle_algorithm = True
+    wbufsize = 65536
 
     def log_message(self, fmt, *args):
         pass

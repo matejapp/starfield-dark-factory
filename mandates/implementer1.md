@@ -1,5 +1,5 @@
 Harness: OpenCode
-Model: 5e6f7b5c-5048-46a2-bfeb-18199c18f01b
+Model: deepseek-flash (5e6f7b5c-5048-46a2-bfeb-18199c18f01b)
 Provider: DeepSeek API (hosted)
 Effort: as the seat is set up
 

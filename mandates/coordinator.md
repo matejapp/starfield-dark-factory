@@ -15,7 +15,7 @@ phase. Everything else (speed, polish, extra cases) comes after that, and only i
 ## Seats you work with
 | Handle | Harness / model | Good for |
 |---|---|---|
-| @implementer1 | OpenCode, DeepSeek (5e6f7b5c-5048-46a2-bfeb-18199c18f01b) | small, well-specified, self-contained items |
+| @implementer1 | OpenCode, deepseek-flash | small, well-specified, self-contained items |
 | @implementer2 | Claude Code, Sonnet 5.5 | medium items, integration, the trickiest module |
 | @reviewer | Claude Code, Opus 5.5 | acceptance checks, verdicts |
 - Implementers run on other computers; you share only the room and the git remote.

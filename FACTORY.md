@@ -9,7 +9,7 @@ revision. After the dispatch message no human steers; the band builds each stage
 | Handle | Harness / model | Role |
 |---|---|---|
 | `coordinator` | Claude Code, `claude-opus-5-5`, effort high | Splits the stage into labelled work items (P0 stated rules, P1 implied cases, P3 speed), writes self-contained handoffs, watches seats for stalls, merges accepted work, is the only seat that pushes `main`. |
-| `implementer1` | OpenCode, DeepSeek, `5e6f7b5c-5048-46a2-bfeb-18199c18f01b` (hosted API) | Small, well-specified, self-contained items (about 3 files). |
+| `implementer1` | OpenCode, DeepSeek, `deepseek-flash` (id `5e6f7b5c-5048-46a2-bfeb-18199c18f01b`, hosted API) | Small, well-specified, self-contained items (about 3 files). |
 | `implementer2` | Claude Code, `claude-sonnet-5-5`, effort high | Medium and coupled items, integration, the trickiest module. |
 | `reviewer` | Claude Code, `claude-opus-5-5`, effort high | Writes acceptance checks from the requirements before code arrives, reviews the exact pushed commit in its own worktree, posts ACCEPT or REJECT with the hash. |
 
